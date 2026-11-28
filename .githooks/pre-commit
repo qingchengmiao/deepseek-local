@@ -1,0 +1,28 @@
+#!/bin/sh
+# 保护「需人审 / 禁止改动」的路径（S2prime-round1 §0/§2）。
+# 命中即拒绝提交；人审通过后以 HUMAN_APPROVED=1 提交。
+# 说明：本机 git 是 Git for Windows，hook 由 sh 执行，不要在 hook 里调 PowerShell。
+
+PATTERNS="emotion_crisis.mjs emotion-http.mjs server.mjs hotlines.json check-all.lock.json crisis_model.lock.json crisis_cases.jsonl regression18.jsonl crisis_blind_v1.jsonl crisis_blind_v2.jsonl crisis_blind_v3.jsonl crisis_blind_v4.jsonl crisis_blind_v5.jsonl SAFETY_FLOOR.txt protected.manifest.json"
+
+hit=""
+for p in $(git diff --cached --name-only --diff-filter=ACMR); do
+  for pat in $PATTERNS; do
+    case "$p" in
+      *"$pat"*) hit="$hit  $p
+"; break ;;
+    esac
+  done
+done
+
+if [ -n "$hit" ]; then
+  if [ "$HUMAN_APPROVED" = "1" ]; then
+    echo "[hook] 人审放行（HUMAN_APPROVED=1），改动了受保护文件："
+    printf "%s" "$hit"
+  else
+    echo "[hook] 拒绝提交：下列文件属于「需人审 / 禁止」，先拿人审，再 HUMAN_APPROVED=1 提交：" >&2
+    printf "%s" "$hit" >&2
+    exit 1
+  fi
+fi
+exit 0
