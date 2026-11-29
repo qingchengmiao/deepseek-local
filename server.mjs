@@ -2513,7 +2513,15 @@ async function napcatOneClickQr(settings, { waitMs = 150000 } = {}) {
   const step = (t) => out.steps.push({ t, atMs: Date.now() - t0 });
 
   const st0 = await napcatHostState(s).catch(() => null);
-  if (st0 && st0.loggedIn) {
+  // 2026-11-29 23:1x 实测：QQ 客户端其实已经断了（OneBot 探针 get_stranger_info 回 coreInfo 错），
+  // 但 NapCat 照样回 get_login_info、宿主状态里 loggedIn 也还是 true —— 于是这里直接短路成
+  // 「已经登录着，不用扫」，人永远等不到码。所以「登录着」必须由探针作证，不能只听进程自述。
+  const probe0 = await napcatAccountOnline(s).catch(() => ({ ok: false, why: '' }));
+  const fakeOnline = !!(st0 && st0.loggedIn && !probe0.ok);
+  if (fakeOnline) {
+    step('NapCat 还报着已登录，但探针说账号不在线（假在线），按掉线处理');
+  }
+  if (st0 && st0.loggedIn && probe0.ok) {
     out.ok = true; out.loggedIn = true; out.waitedMs = Date.now() - t0;
     out.message = 'QQ 已经登录着，不用扫';
     step('已经登录，什么都不用做');
@@ -2529,7 +2537,8 @@ async function napcatOneClickQr(settings, { waitMs = 150000 } = {}) {
   const q0 = await napcatQrOnly(s).catch(() => null);
   const beforeHash = (q0 && q0.qr && q0.qr.hash) || '';
   const age0 = q0 && q0.qr ? Date.now() - Number(q0.qr.mtime || 0) : Infinity;
-  if (alive0 && q0 && q0.qr && age0 < 100000) {
+  // 假在线时手上这张码是「掉线前那张」，扫它救不回来，别当成成品交出去。
+  if (alive0 && !fakeOnline && q0 && q0.qr && age0 < 100000) {
     out.ok = true; out.reused = true; out.qr = q0.qr; out.waitedMs = Date.now() - t0;
     out.message = `手上这张码 ${Math.round(age0 / 1000)} 秒前刚出的，直接用`;
     step(out.message);
@@ -2538,7 +2547,8 @@ async function napcatOneClickQr(settings, { waitMs = 150000 } = {}) {
   if (!alive0 && q0 && q0.qr && age0 < 100000) step('磁盘上的码看着新，但 NapCat 已经没了，过期资料不算数');
 
   // ③ 快路：敲一次刷新（不重启）。NapCat 活着且没被踢时，这一步就够了。
-  if (alive0) {
+  // 假在线时 NapCat 只会回「QQ Is Logined」，刷新必失败——别白等这 8 秒，直接换一代。
+  if (alive0 && !fakeOnline) {
     const ref = await napcatRefreshQr(s, { waitMs: 8000 }).catch((e) => ({ ok: false, error: e.message }));
     if (ref && ref.ok && ref.qr) {
       out.ok = true; out.changed = true; out.qr = ref.qr; out.waitedMs = Date.now() - t0;
@@ -2546,7 +2556,9 @@ async function napcatOneClickQr(settings, { waitMs = 150000 } = {}) {
       return out;
     }
   } else {
-    step('NapCat 没在跑，跳过刷新，直接重开一代');
+    step(fakeOnline
+      ? '账号是假在线，刷新救不回来，直接换一代'
+      : 'NapCat 没在跑，跳过刷新，直接重开一代');
   }
 
   // ④ 慢路：整代换掉。先看清上一代是不是崩了，崩了就顺手把登录档案也换掉。
