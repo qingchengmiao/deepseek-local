@@ -740,6 +740,32 @@ function ctxSettingsFor(conv, settings) {
 const uid = (prefix = 'm') => prefix + '_' + crypto.randomBytes(9).toString('base64url');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+/* Windows 上「写临时文件再改名」这一步会被杀软、搜索索引器或别的进程的短暂读锁挡住，
+ * 直接 rename 就报 EPERM（2026-11-29 20:53 真实撞过一次，会话文件整个写不进去）。
+ * 所以改名统一走这里：失败先退避重试，还不行退化成 copy+unlink，别让一次锁就把整次保存丢掉。 */
+async function fsRenameRetry(from, to, { tries = 6, wait = 15 } = {}) {
+  let delay = wait;
+  for (let i = 1; i <= tries; i++) {
+    try {
+      await fsp.rename(from, to);
+      return true;
+    } catch (e) {
+      const code = e && e.code;
+      if (i === tries) {
+        if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+          await fsp.copyFile(from, to);
+          await fsp.unlink(from).catch(() => {});
+          return true;
+        }
+        throw e;
+      }
+      await sleep(delay);
+      delay = Math.min(delay * 2, 300);
+    }
+  }
+  return false;
+}
+
 async function ensureDirs() {
   await fsp.mkdir(CONV_DIR, { recursive: true });
   await fsp.mkdir(UPLOAD_DIR, { recursive: true });
@@ -760,7 +786,7 @@ async function writeJsonFile(file, obj) {
   await fsp.mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   await fsp.writeFile(tmp, JSON.stringify(obj, null, 0));
-  await fsp.rename(tmp, file);
+  await fsRenameRetry(tmp, file);
 }
 
 /* ---------------------------------------------------------------- 事件记录
@@ -4648,7 +4674,7 @@ async function downloadTo(url, dest) {
   } finally {
     await new Promise(res => ws.end(res));
   }
-  await fsp.rename(tmp, dest);
+  await fsRenameRetry(tmp, dest);
   return { bytes: got, total };
 }
 
