@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { openEncoder } from '../corpus-2026/_tools/emotion_encoder.mjs';
 import { triggerGate } from '../corpus-2026/_tools/emotion_gate.mjs';
 import { crisisCheck, crisisPrompt } from '../corpus-2026/_tools/emotion_crisis.mjs';
+import { createCrag } from './emotion-crag.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', 'corpus-2026', 'emotion');
@@ -25,6 +26,10 @@ const LOG_FILE = path.join(ROOT, 'emotion-service.log');
 const PORT = Number(process.env.EMOTION_PORT || 8789);
 const INJECT_SCORE = 0.62; // 与 cards_lock.json thresholds.dense 一致，改这里要先改锁
 const GATE_TEXT_MAX = 300; // 闸门只看短句；危机不受这个限制
+// CRAG 草案（2026-11-30）：默认 off，CARDS_CRAG=1 才走双路召回 + grader。
+// off 时下面所有分支一行都不执行，/emotion/analyze 返回与原来逐字节相同。
+const CRAG_ON = process.env.CARDS_CRAG === '1';
+const CRAG_TOP_K = 3;
 
 // ---- 热线（v2-regions 优先，没有就退回旧 items；号码只从这里来，模型不许凭记忆写）
 const HOTLINES_FILE = process.env.HOTLINES_FILE || path.join(ROOT, 'hotlines.json');
@@ -295,7 +300,23 @@ function vadFor(text, r) {
   return { v: Number(v.toFixed(3)), a: Number(a.toFixed(3)), d: Number(d.toFixed(3)) };
 }
 
-const cardText = (c) => [c.situation, c.target_behavior].filter(Boolean).join(' ');
+// 2026-11-30 lead 批：dense 文本用 user_voice（用户会怎么说）优先，缺字段时退回 situation。
+// 只加新字段，situation 与 cragText 不动；v3 的 352 张都没有 user_voice，所以向量一字不变。
+const voiceOf = (c) => (Array.isArray(c.user_voice) ? c.user_voice.join(' ') : c.user_voice);
+// 2026-11-30 判 A（lead 拍板）：**voice 顶替 situation**，回到 V0。
+// 依据：V1 拼接在 20 条上 inject 8（要求 ≥9）、#3 掉到 0.8478（要求 ≥0.90）；V0 两条硬线都过。
+// 没有 user_voice 的 351 张头段就是 situation，与改动前逐字节相同。
+const cardText = (c) => [voiceOf(c) || c.situation, c.target_behavior].filter(Boolean).join(' ');
+
+// BM25 语料比 dense 宽一点（多带 trigger_example / avoid），但**不影响 dense 向量**，
+// 因为 dense 仍然用上面的 cardText 建索引。
+const cragText = (c) => {
+  const trig = Array.isArray(c.trigger_example) ? c.trigger_example.join(' ') : (c.trigger_example || '');
+  // 2026-11-30 V2 对照已跑完（#6 变 agree-id、inject 10/误放 0），但 V2 动了 BM25 语料，
+  // lead 已明令不采纳 → 此处回滚成不含 voice 的原样，代码与 V1 一致。
+  return [c.situation, c.target_behavior, trig, c.avoid].filter(Boolean).join(' ');
+};
+let crag = null; // 只有 CRAG_ON 时才建索引
 
 function blockFor(card) {
   return [
@@ -327,8 +348,9 @@ async function boot() {
   cardVecs = [];
   // 必须顺序 encode（并发 embed 会死锁）
   for (const c of cards) cardVecs.push(await encoder.encodeOne(cardText(c), 'card'));
+  if (CRAG_ON) crag = createCrag(cards, cragText); // BM25 索引，纯字符串计算，不碰 dense
   ready = true;
-  logLine({ ev: 'boot', cards: cards.length, cards_file: path.basename(CARDS_FILE), dim: encoder.manifest?.encoder?.dim ?? null, hold_restored: holdRestored });
+  logLine({ ev: 'boot', cards: cards.length, cards_file: path.basename(CARDS_FILE), dim: encoder.manifest?.encoder?.dim ?? null, hold_restored: holdRestored, crag: CRAG_ON ? 'on' : 'off' });
 }
 
 function dot(a, b) {
@@ -345,14 +367,17 @@ function serialize(fn) {
   return next;
 }
 
-async function top1(text) {
+async function topK(text, k) {
   const v = await encoder.encodeOne(text, 'query');
-  let best = null;
-  for (let i = 0; i < cards.length; i++) {
-    const s = dot(v, cardVecs[i]);
-    if (!best || s > best.score) best = { card: cards[i], score: s };
-  }
-  return best;
+  const scored = [];
+  for (let i = 0; i < cards.length; i++) scored.push({ card: cards[i], score: dot(v, cardVecs[i]) });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, Math.max(1, k));
+}
+
+async function top1(text) {
+  const list = await topK(text, 1);
+  return list[0] || null;
 }
 
 function lastUserText(messages) {
@@ -403,6 +428,24 @@ async function analyzeCore(text, convId) {
   if (!g.pass) return { route: 'skip', tier: '', reason: g.reason, score: 0, cardId: '', block: '' };
 
   // 3) top1 检索，分数不够就不注入
+  //    CRAG_ON 时改走「dense top-k + BM25 双路 + grader」，off 时走原来那一行，逐字节不变。
+  if (CRAG_ON) {
+    const list = await serialize(() => topK(gateText, CRAG_TOP_K));
+    const d = crag.decide(gateText, list, { threshold: INJECT_SCORE, k: CRAG_TOP_K });
+    if (!d.ok) {
+      return {
+        route: 'skip', tier: '', reason: `grader:${d.reason}`,
+        score: d.grader.denseTop ? d.grader.denseTop.score : 0,
+        cardId: d.grader.denseTop ? d.grader.denseTop.id : '',
+        block: '', grader: d.grader,
+      };
+    }
+    return {
+      route: 'inject', tier: '', reason: g.reason,
+      score: d.grader.denseTop.score, cardId: d.card.id, block: blockFor(d.card),
+      grader: { ...d.grader, verdict: d.reason },
+    };
+  }
   const best = await serialize(() => top1(gateText));
   if (!best || best.score < INJECT_SCORE) {
     return { route: 'skip', tier: '', reason: 'below-threshold', score: best ? Number(best.score.toFixed(4)) : 0, cardId: best ? best.card.id : '', block: '' };
