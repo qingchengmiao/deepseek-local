@@ -143,9 +143,41 @@ function holdBump(convId) {
   holdSave();
 }
 
+// 2026-11-30 修：过期即无效。原来 holdTick / holdLeft / health 都不看 at，
+// 一条过了 30 分钟的 hold 会永远留在内存里、继续把 route 改写成 attention/flag。
+// 只在内存里删（磁盘 holdSave 本来就不落过期项），不动 HOLD_TURNS / HOLD_TTL_MS / crisisCheck。
+function holdExpired(v, now) {
+  const t = now == null ? Date.now() : now;
+  return !v || !(Number(v.left) > 0) || !(Number(v.at) > 0) || t - Number(v.at) > HOLD_TTL_MS;
+}
+
+// 唯一的读路径：超 TTL 就地删内存（不是跳过），再报剩余轮数。
+// holdLeft 与 /health 的 active 都走它，不许另写一套判据。
+function holdLiveOne(convId) {
+  const v = convId ? riskHolds.get(convId) : null;
+  if (!v) return 0;
+  if (holdExpired(v)) {
+    riskHolds.delete(convId);
+    logLine({ ev: 'hold-expire', where: 'read' });
+    return 0;
+  }
+  return Number(v.left) || 0;
+}
+
+function holdActiveCount() {
+  for (const id of [...riskHolds.keys()]) holdLiveOne(id);
+  return riskHolds.size;
+}
+
 function holdTick(convId) {
   if (!convId) return 0;
   const cur = riskHolds.get(convId);
+  if (cur && holdExpired(cur)) {
+    riskHolds.delete(convId);
+    holdSave();
+    logLine({ ev: 'hold-expire', where: 'tick' });
+    return 0;
+  }
   const left = ((cur && cur.left) || 0) - 1;
   if (left > 0) { riskHolds.set(convId, { left, at: Date.now() }); holdSave(); return left; }
   riskHolds.delete(convId);
@@ -153,7 +185,9 @@ function holdTick(convId) {
   return 0;
 }
 
-function holdLeft(convId) { const v = convId ? riskHolds.get(convId) : null; return (v && v.left) || 0; }
+function holdLeft(convId) {
+  return holdLiveOne(convId);
+}
 
 // ── VAD（只读标签，2026-11-30）────────────────────────────────────────
 // 来源只有两样：现有 352 张卡的 emotion 标签 + 句面词表。不引模型、不加依赖。
@@ -182,6 +216,46 @@ const CONCRETE_RE = /[0-9]|楼|层|天台|窗|阳台|桥|江|河|地铁|刀|药|
 const clamp1 = (x) => Math.max(-1, Math.min(1, x));
 const hitCount = (text, words) => words.reduce((n, w) => (text.includes(w) ? n + 1 : n), 0);
 
+// 2026-11-30 lead 定：情绪词表匹配前必须剥离否定。
+// 「不/没/别/未/无」+（可插太/很/怎么…）+ 词 → 该词反向；「不舒服」不得算正向。
+// 自带否定的词（不错/不想/没意思/没希望/睡不着）不做翻转，否则会把否定词翻成正向。
+const NEG_CHARS = /[不没别未无非]/;
+const SOFT_FILL = /[太很怎那么别特是就还也正]/;
+const SELF_NEG = new Set([...POS_WORDS, ...NEG_WORDS].filter((w) => NEG_CHARS.test(w)));
+function isNegated(text, at) {
+  let i = at - 1;
+  for (let hops = 0; i >= 0 && hops < 3; hops += 1, i -= 1) {
+    const ch = text[i];
+    if (NEG_CHARS.test(ch)) return true;
+    if (!SOFT_FILL.test(ch)) return false;
+  }
+  return false;
+}
+function lexCounts(text) {
+  let pos = 0;
+  let neg = 0;
+  const scan = (words, isPos) => {
+    for (const w of words) {
+      if (!text.includes(w)) continue;
+      let from = 0;
+      for (;;) {
+        const at = text.indexOf(w, from);
+        if (at < 0) break;
+        const flipped = !SELF_NEG.has(w) && isNegated(text, at);
+        if (isPos) {
+          if (flipped) neg += 1;
+          else pos += 1;
+        } else if (flipped) pos += 1;
+        else neg += 1;
+        from = at + w.length;
+      }
+    }
+  };
+  scan(POS_WORDS, true);
+  scan(NEG_WORDS, false);
+  return { pos, neg };
+}
+
 function arousalStep(r) {
   if (r.route === 'crisis') return CRISIS_AROUSAL[r.tier] ?? 0.60;
   if (r.action === 'flag') return 0.42;
@@ -197,8 +271,8 @@ function vadFor(text, r) {
 
   // v：卡面情绪符号为主，句面词表校正；危机一律压到负向
   let v;
-  const pos = hitCount(text, POS_WORDS);
-  const neg = hitCount(text, NEG_WORDS);
+  // 否定剥离后计数：「不舒服」算负向，「不错/睡不着」这类自带否定的词不翻转
+  const { pos, neg } = lexCounts(text);
   const lex = pos || neg ? clamp1((pos - neg) * 0.35) : 0;
   if (prior) v = clamp1(prior.v * 0.7 + lex * 0.3);
   else v = pos || neg ? lex : 0;
@@ -381,7 +455,7 @@ const server = http.createServer((req, res) => {
         numbers: hotlineNumbers(),
         footer_passive: FOOTER_PASSIVE,
       },
-      risk_hold: { turns: HOLD_TURNS, active: riskHolds.size, ttl_min: Math.round(HOLD_TTL_MS / 60000), state_file: path.basename(HOLD_STATE_FILE) },
+      risk_hold: { turns: HOLD_TURNS, active: holdActiveCount(), ttl_min: Math.round(HOLD_TTL_MS / 60000), state_file: path.basename(HOLD_STATE_FILE) },
     });
   }
 
