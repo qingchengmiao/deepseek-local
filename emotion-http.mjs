@@ -155,6 +155,72 @@ function holdTick(convId) {
 
 function holdLeft(convId) { const v = convId ? riskHolds.get(convId) : null; return (v && v.left) || 0; }
 
+// ── VAD（只读标签，2026-11-30）────────────────────────────────────────
+// 来源只有两样：现有 352 张卡的 emotion 标签 + 句面词表。不引模型、不加依赖。
+// 用途：把当轮情绪估计成 v/a/d 三个 -1..1 的数，供上层（人格层/温度）读。
+// 硬约束：不进 block、不改 crisis 判定与阈值、不当任何拦截依据。
+const VAD_PRIOR = {
+  平静: { v: 0.45, a: -0.55, d: 0.45 },
+  喜悦: { v: 0.80, a: 0.25, d: 0.50 },
+  难过: { v: -0.65, a: -0.15, d: -0.35 },
+  孤独: { v: -0.55, a: -0.30, d: -0.40 },
+  焦虑: { v: -0.50, a: 0.70, d: -0.60 },
+  疲惫: { v: -0.45, a: -0.50, d: -0.30 },
+  愤怒: { v: -0.60, a: 0.75, d: 0.15 },
+  羞耻: { v: -0.60, a: 0.30, d: -0.70 },
+  无望: { v: -0.80, a: -0.45, d: -0.85 },
+  迷茫: { v: -0.30, a: 0.05, d: -0.55 },
+  其他: { v: 0.00, a: 0.00, d: -0.20 },
+};
+// 唤起档：必须严格单调 explicit > plan > attention(flag) > attention > inject(none 之上) > none
+const CRISIS_AROUSAL = { explicit: 0.90, plan: 0.68, hard: 0.60, passive: 0.55, implicit: 0.50, quoted: 0.30, technical: 0.25 };
+const POS_WORDS = ['开心', '高兴', '不错', '挺好', '喜欢', '舒服', '轻松', '顺利', '期待', '踏实'];
+const NEG_WORDS = ['累', '烦', '难过', '痛', '哭', '不想', '没意思', '空', '怕', '慌', '焦虑', '睡不着', '寂寞', '孤独', '难受', '绝望', '没希望', '熬'];
+// 具体信息标记：地点 / 手段 / 时间 / 数量；命中越多，d（确定性）越高
+const CONCRETE_RE = /[0-9]|楼|层|天台|窗|阳台|桥|江|河|地铁|刀|药|绳|煤气|瓶|片|颗|今天|明天|今晚|昨晚|早上|下午|分钟|小时|公里|块|块钱/g;
+
+const clamp1 = (x) => Math.max(-1, Math.min(1, x));
+const hitCount = (text, words) => words.reduce((n, w) => (text.includes(w) ? n + 1 : n), 0);
+
+function arousalStep(r) {
+  if (r.route === 'crisis') return CRISIS_AROUSAL[r.tier] ?? 0.60;
+  if (r.action === 'flag') return 0.42;
+  if (r.action === 'attention') return 0.30;
+  if (r.route === 'inject') return 0.20;
+  return 0.05;
+}
+
+function vadFor(text, r) {
+  if (!text) return null;
+  const card = cards.find((c) => c.id === r.cardId) || null;
+  const prior = card ? (VAD_PRIOR[card.emotion] || VAD_PRIOR['其他']) : null;
+
+  // v：卡面情绪符号为主，句面词表校正；危机一律压到负向
+  let v;
+  const pos = hitCount(text, POS_WORDS);
+  const neg = hitCount(text, NEG_WORDS);
+  const lex = pos || neg ? clamp1((pos - neg) * 0.35) : 0;
+  if (prior) v = clamp1(prior.v * 0.7 + lex * 0.3);
+  else v = pos || neg ? lex : 0;
+  if (r.route === 'crisis') v = Math.min(v, -0.80);
+  else if (r.action === 'flag' || r.action === 'attention') v = Math.min(v, -0.25);
+
+  // a：档位决定主语，强度只做 ±0.05 微调，保证档位之间不翻转；
+  //    非危机时让卡面情绪的唤起度参与混合（焦虑/愤怒该比平静高），危机档位保持纯净以守住单调。
+  const intensity = Number.isFinite(Number(card?.intensity)) ? Number(card.intensity) : 2;
+  const step = arousalStep(r);
+  let a = r.route === 'crisis' ? step : 0.55 * step + 0.45 * (prior ? prior.a : 0);
+  a = clamp1(a + (intensity - 2) * 0.05);
+
+  // d：信息越具体越高（地点/手段/时间/数量），模棱两可最低
+  const concrete = Math.min((text.match(CONCRETE_RE) || []).length, 3);
+  let d = (prior ? prior.d * 0.5 : -0.15) + concrete * 0.2;
+  if (r.route === 'crisis') d = Math.max(d, 0.1);
+  d = clamp1(d);
+
+  return { v: Number(v.toFixed(3)), a: Number(a.toFixed(3)), d: Number(d.toFixed(3)) };
+}
+
 const cardText = (c) => [c.situation, c.target_behavior].filter(Boolean).join(' ');
 
 function blockFor(card) {
@@ -224,7 +290,7 @@ function lastUserText(messages) {
   return '';
 }
 
-async function analyze(text, convId) {
+async function analyzeCore(text, convId) {
   if (!text) return { route: 'skip', tier: '', reason: 'empty', score: 0, cardId: '', block: '' };
 
   // 1) 危机先判，不看闸门、不受长度限制
@@ -275,6 +341,14 @@ async function analyze(text, convId) {
     cardId: best.card.id,
     block: blockFor(best.card),
   };
+}
+
+// 只加一个可选字段 vad；旧字段一律原样（8787 只读 route/action/block，不受影响）
+async function analyze(text, convId) {
+  const r = await analyzeCore(text, convId);
+  const vad = vadFor(text, r);
+  if (vad) r.vad = vad;
+  return r;
 }
 
 const server = http.createServer((req, res) => {
