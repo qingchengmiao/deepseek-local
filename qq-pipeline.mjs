@@ -31,9 +31,55 @@ export function createPipeline(stages) {
 }
 
 /**
- * QQ 收到一批消息后的标准阶段表。
- * d 由 server.mjs 注入（那边有 qqState、持久化、模型、发送通道）。
+ * 把一条回答切成几个「气泡」——真人聊天是一句一句敲出去的，不是把整段塞进一个框。
+ *
+ * 和以前那个 qqSemanticParts 的区别：那个按段落切，切出来的段落各自成篇，
+ * 手机上读着像两三个人在轮流说话；这里只按句子边界切，一次回答始终是同一个人、
+ * 同一个口气，变的只是发送节奏。
+ *
+ * @param {string} text 模型回答
+ * @param {{maxBubble?: number, maxCount?: number}} opts 单个气泡上限字数、最多几条
  */
+export function qqBubbles(text, { maxBubble = 70, maxCount = 5 } = {}) {
+  const src = String(text || '').replace(/\r/g, '').trim();
+  if (!src) return [];
+
+  // 先按行，再按句末标点切；句号、问号、感叹号、分号、省略号都算边界
+  const sentences = [];
+  for (const line of src.split(/\n+/)) {
+    const t = line.trim();
+    if (!t) continue;
+    for (const m of t.match(/[^。！？!?；;…~]+[。！？!?；;…~]*/g) || [t]) {
+      const s = m.trim();
+      if (s) sentences.push(s);
+    }
+  }
+
+  // 一条太长（模型偶尔不换气）就按逗号再切，别让一个气泡撑满屏
+  const bubbles = [];
+  for (const s of sentences) {
+    if (s.length <= maxBubble) { bubbles.push(s); continue; }
+    let buf = '';
+    for (const piece of s.split(/(?<=[，,、])/)) {
+      if (buf && (buf + piece).length > maxBubble) { bubbles.push(buf); buf = ''; }
+      buf += piece;
+    }
+    if (buf) bubbles.push(buf);
+  }
+
+  // 超过条数上限就把最短的相邻两条并起来——宁可少发一条，也别一口气刷五条以上
+  while (bubbles.length > maxCount) {
+    let k = 0;
+    for (let i = 1; i < bubbles.length - 1; i++) {
+      if (bubbles[i].length < bubbles[k].length) k = i;
+    }
+    bubbles[k] = bubbles[k] + bubbles[k + 1];
+    bubbles.splice(k + 1, 1);
+  }
+  return bubbles;
+}
+
+
 export function qqStages(d) {
   const {
     state, pickNew, saveQqSeen, qqRemember, qqConversation,
@@ -158,13 +204,18 @@ export function qqStages(d) {
           try {
             const res = await chatOnce(conv, ask, ctx.settings, { attachments: atts, relay: item, mobile: true });
             stage = 'send';
-            // 一条回完就一条发出去。以前这里按 qqSemanticParts 把回答拆成最多 3 段、每段隔 700ms，
-            // 手机上看着像两三个人接连说话，同一句回答被读成两种口气。
-            // 真机 2026-11-30 11:36 实测：sent=3 就是这么来的。
+            // 拆成几声发（2026-11-30 用户要求「要拆分后发到 QQ，不要一整段」）：
+            // 按句末切，句子本身就是长短不一的，发出来才像人在一条一条敲。
+            // 和以前那个 qqSemanticParts 拆段不一样——那是按段落切、切完像几个人在说；
+            // 这里只切句子，口气始终是同一个人，间隔也随机，不整齐。
+            const bubbles = qqBubbles(res.answer);
             const ids = [];
-            const sent = await qqSendText(String(res.answer || '').trim());
-            if (sent) ids.push(sent);
-            ctx.outs.push({ messageId: item.messageId, answer: res.answer.slice(0, 120), parts: 1, sentIds: ids });
+            for (let i = 0; i < bubbles.length; i++) {
+              if (i) await sleep(380 + Math.floor(Math.random() * 420));
+              const sent = await qqSendText(bubbles[i]);
+              if (sent) ids.push(sent);
+            }
+            ctx.outs.push({ messageId: item.messageId, answer: res.answer.slice(0, 120), parts: bubbles.length, sentIds: ids });
           } catch (e) {
             // 光记一句「fetch failed」分不清是模型接口挂了还是 NapCat 断了：
             // 2026-11-30 11:43 那次，事后只能靠 events.jsonl 里 QQ 掉线/回来两条线猜。
