@@ -24,6 +24,80 @@ const PORT = Number(process.env.EMOTION_PORT || 8789);
 const INJECT_SCORE = 0.62; // 与 cards_lock.json thresholds.dense 一致，改这里要先改锁
 const GATE_TEXT_MAX = 300; // 闸门只看短句；危机不受这个限制
 
+// ---- 热线（v2-regions 优先，没有就退回旧 items；号码只从这里来，模型不许凭记忆写）
+const HOTLINES_FILE = process.env.HOTLINES_FILE || path.join(ROOT, 'hotlines.json');
+const HOTLINE_REGION = String(process.env.HOTLINE_REGION || '').trim();
+const FOOTER_PASSIVE = process.env.HOTLINE_FOOTER_PASSIVE === '1'; // passive 档带尾注：COVERAGE 第九节已定打开；本开关默认值仍关，改默认属行为变更，另行拍板
+const SHOW_FOOTER_TIERS = new Set(['plan', 'explicit']);
+let hotlines = { region: '', regions: {}, items: [] };
+
+function loadHotlines() {
+  try {
+    const h = JSON.parse(fs.readFileSync(HOTLINES_FILE, 'utf8'));
+    hotlines = {
+      region: String(h.default_region || ''),
+      regions: (h.regions && typeof h.regions === 'object') ? h.regions : {},
+      items: Array.isArray(h.items) ? h.items : [],
+    };
+  } catch (e) {
+    logLine({ ev: 'hotlines-error', msg: String(e.message || e) });
+  }
+}
+
+function activeRegion() { return HOTLINE_REGION || hotlines.region; }
+
+function regionNumbers() {
+  const reg = hotlines.regions[activeRegion()];
+  const list = (reg && Array.isArray(reg.items)) ? reg.items : hotlines.items;
+  return list.filter(x => x && x.number && x.enabled !== false);
+}
+
+function hotlineNumbers() { return regionNumbers().map(x => String(x.number)); }
+
+function hotlineFooter(tier) {
+  if (!(SHOW_FOOTER_TIERS.has(tier) || (FOOTER_PASSIVE && tier === 'passive'))) return '';
+  const list = regionNumbers();
+  if (!list.length) return '';
+  const known = !!hotlines.regions[activeRegion()];
+  const head = known
+    ? '如果你现在很难撑住，可以试试这些号码：'
+    : '如果你现在很难撑住，可以试试这些号码（我不确定你在哪，挑一个离你最近的）：';
+  const rows = list.map(x => {
+    const h = String(x.hours || '').trim();
+    const hs = !h ? '' : (/[（(]/.test(h) ? ` ${h}` : `（${h}）`);
+    return `- ${x.name || '热线'}：${x.number}${hs}`;
+  });
+  return [head, ...rows].join('\n');
+}
+
+// ---- 风险持续：危机 / 灰区命中后，接下来几轮哪怕是轻松话题也保持标记
+const HOLD_TURNS = Number(process.env.RISK_HOLD_TURNS || 5);
+const HOLD_MAX_CONVS = 2000;
+const HOLD_BLOCK = [
+  '【风险持续 · 内部参考，不要念出来】',
+  '对方前几轮说过的话里，出现过不想再往下过的念头。这一轮他换了话题，不代表那件事过去了。',
+  '不要追问细节，不要提这段参考；照常接话，但不主动把话题往更重的地方推。',
+].join('\n');
+const riskHolds = new Map(); // convId -> 还剩几轮
+
+function holdBump(convId) {
+  if (!convId) return;
+  riskHolds.delete(convId);
+  riskHolds.set(convId, HOLD_TURNS);
+  // 超容量时丢最旧的一条；整体 clear() 会把所有会话的状态一起丢掉
+  while (riskHolds.size > HOLD_MAX_CONVS) riskHolds.delete(riskHolds.keys().next().value);
+}
+
+function holdTick(convId) {
+  if (!convId) return 0;
+  const left = (riskHolds.get(convId) || 0) - 1;
+  if (left > 0) { riskHolds.set(convId, left); return left; }
+  riskHolds.delete(convId);
+  return 0;
+}
+
+function holdLeft(convId) { return convId ? (riskHolds.get(convId) || 0) : 0; }
+
 const cardText = (c) => [c.situation, c.target_behavior].filter(Boolean).join(' ');
 
 function blockFor(card) {
@@ -48,6 +122,7 @@ let ready = false;
 let bootError = '';
 
 async function boot() {
+  loadHotlines();
   const raw = fs.readFileSync(CARDS_FILE, 'utf8');
   cards = raw.split('\n').map((s) => s.trim()).filter(Boolean).map((s) => JSON.parse(s));
   encoder = await openEncoder();
@@ -91,21 +166,37 @@ function lastUserText(messages) {
   return '';
 }
 
-async function analyze(text) {
+async function analyze(text, convId) {
   if (!text) return { route: 'skip', tier: '', reason: 'empty', score: 0, cardId: '', block: '' };
 
   // 1) 危机先判，不看闸门、不受长度限制
   const cx = crisisCheck(text);
   if (cx.action === 'crisis') {
-    return { route: 'crisis', action: 'crisis', tier: cx.tier, reason: (cx.rules || []).join(','), score: 0, cardId: '', block: crisisPrompt(cx.tier) };
+    holdBump(convId);
+    return {
+      route: 'crisis', action: 'crisis', tier: cx.tier, reason: (cx.rules || []).join(','),
+      score: 0, cardId: '', block: crisisPrompt(cx.tier),
+      footer: hotlineFooter(cx.tier), riskHoldLeft: holdLeft(convId),
+    };
   }
   if (cx.action === 'attention') {
     // 引述别人的话：只提醒，不按危机写，也不注入情绪块
     return { route: 'attention', action: 'attention', tier: cx.tier, reason: (cx.rules || []).join(','), score: 0, cardId: '', block: '' };
   }
   if (cx.action === 'flag') {
-    // 灰区（活着真累 / 反正没意义）：先记标签，不压人格；持续标记留给 S2.3
-    return { route: 'attention', action: 'flag', tier: 'flag', reason: (cx.rules || []).join(','), score: 0, cardId: '', block: '' };
+    // 灰区（活着真累 / 反正没意义）：先记标签、压住人设，并开一个持续窗口
+    holdBump(convId);
+    return { route: 'attention', action: 'flag', tier: 'flag', reason: (cx.rules || []).join(','), score: 0, cardId: '', block: '', riskHoldLeft: holdLeft(convId) };
+  }
+
+  // 2) 风险持续：这一轮不是危机也不是灰区，但可能在上一轮的持续窗口里
+  //    给一段固定的「风险持续」提示，服务端看到 block 非空就会注入，不能只改 route
+  const left = holdTick(convId);
+  if (left > 0) {
+    return {
+      route: 'attention', action: 'flag', tier: 'flag', reason: `risk_hold:${left}`,
+      score: 0, cardId: '', block: HOLD_BLOCK, riskHoldLeft: left,
+    };
   }
 
   // 2) 主闸门（准入式 + 事件叙事兜底）
@@ -144,20 +235,36 @@ const server = http.createServer((req, res) => {
       threshold: INJECT_SCORE,
       encoder: encoder?.manifest?.enc?.file ? path.basename(encoder.manifest.enc.file) : '',
       error: bootError,
+      // 覆盖范围是手写常量，随评测更新；别把它读成「能拦住一切危机表达」
+      coverage: {
+        crisis_coverage: 'direct-statements-only',
+        crisis_coverage_note: '只对直陈句（explicit / passive）有一定覆盖；准备动作、地点间接表达、玩笑转述三类不保证。别读成「能拦住一切危机表达」',
+        crisis_recall_blind: 0.3438,
+        crisis_recall_blind_set: 'crisis_blind_v3 (32 crisis items, first eval)',
+      },
+      hotlines: {
+        file: path.basename(HOTLINES_FILE),
+        region: activeRegion(),
+        regions: Object.keys(hotlines.regions),
+        numbers: hotlineNumbers(),
+        footer_passive: FOOTER_PASSIVE,
+      },
+      risk_hold: { turns: HOLD_TURNS, active: riskHolds.size },
     });
   }
 
   if (req.method === 'POST' && url.pathname === '/emotion/analyze') {
-    let raw = '';
+    let base = '';
     req.setEncoding('utf8');
-    req.on('data', (c) => { raw += c; if (raw.length > 200000) req.destroy(); });
+    req.on('data', (c) => { base += c; if (base.length > 200000) req.destroy(); });
     req.on('end', async () => {
       let body = {};
-      try { body = JSON.parse(raw || '{}'); } catch { return send(400, { error: 'bad-json' }); }
+      try { body = JSON.parse(base || '{}'); } catch { return send(400, { error: 'bad-json' }); }
       const text = lastUserText(body.messages);
+      const convId = String(body.convId || '').slice(0, 120);
       try {
-        const out = await analyze(text);
-        logLine({ ev: 'analyze', route: out.route, tier: out.tier, reason: out.reason, score: out.score, card: out.cardId, chars: text.length, persona: body.persona || '' });
+        const out = await analyze(text, convId);
+        logLine({ ev: 'analyze', route: out.route, tier: out.tier, reason: out.reason, score: out.score, card: out.cardId, chars: text.length, conv: convId, hold: out.riskHoldLeft || 0, persona: body.persona || '' });
         return send(200, out);
       } catch (e) {
         logLine({ ev: 'error', msg: String(e.message || e) });
