@@ -18,7 +18,9 @@ import { crisisCheck, crisisPrompt } from '../corpus-2026/_tools/emotion_crisis.
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..', 'corpus-2026', 'emotion');
-const CARDS_FILE = path.join(ROOT, 'cards_frozen.jsonl');
+// 卡池可切：默认仍是线上在用的 171 张 cards_frozen.jsonl；换卡库（如 cards_v3.jsonl 352 张）
+// 用 EMOTION_CARDS_FILE 指过去，重启即生效，不动代码就能回退。
+const CARDS_FILE = process.env.EMOTION_CARDS_FILE || path.join(ROOT, 'cards_frozen.jsonl');
 const LOG_FILE = path.join(ROOT, 'emotion-service.log');
 const PORT = Number(process.env.EMOTION_PORT || 8789);
 const INJECT_SCORE = 0.62; // 与 cards_lock.json thresholds.dense 一致，改这里要先改锁
@@ -130,7 +132,7 @@ async function boot() {
   // 必须顺序 encode（并发 embed 会死锁）
   for (const c of cards) cardVecs.push(await encoder.encodeOne(cardText(c), 'card'));
   ready = true;
-  logLine({ ev: 'boot', cards: cards.length, dim: encoder.manifest?.enc?.dim ?? null });
+  logLine({ ev: 'boot', cards: cards.length, cards_file: path.basename(CARDS_FILE), dim: encoder.manifest?.encoder?.dim ?? null });
 }
 
 function dot(a, b) {
@@ -231,9 +233,9 @@ const server = http.createServer((req, res) => {
     return send(ready ? 200 : 503, {
       ok: ready,
       cards: cards.length,
-      dim: encoder?.manifest?.enc?.dim ?? null,
+      dim: encoder?.manifest?.encoder?.dim ?? null,
       threshold: INJECT_SCORE,
-      encoder: encoder?.manifest?.enc?.file ? path.basename(encoder.manifest.enc.file) : '',
+      encoder: encoder?.manifest?.encoder?.gguf ? path.basename(encoder.manifest.encoder.gguf) : '',
       error: bootError,
       // 覆盖范围是手写常量，随评测更新；别把它读成「能拦住一切危机表达」
       coverage: {
