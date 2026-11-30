@@ -21,15 +21,20 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 
 // ---------------------------------------------------------------- 数值（集中一处）
-// 未拍板：等 lead 转用户确认（α/β/λ/Vexp 维度/是否可见）。
-// 下面四个是提案默认值，不要散落到调用点；要改就改这里。
+// ★ 用户 2026-11-30 17:02 定为重点实现，数值可改。
+// 下面这些是提案默认值，不要散落到调用点；要改就改这里。
+// 式子：Vexp(t) = α·Vexp(t−1) + β·Δ，Et = Et(t−1)·e^(−λΔt)。
+// λ 两套口径都在这里：LAMBDA_PER_SEC 给人看（ln2/1800，半衰期 30 分钟），
+// LAMBDA 是 tick() 里实际乘 dt(毫秒) 的那个 —— 两者只差 1000。
 export const PERSONA_CONST = {
   ALPHA: 0.97,          // vexp 的滑动惯性：越大越「记仇」，越小越随每轮重写
   BETA: 0.15,           // 单轮 interaction 的影响强度
-  HALF_LIFE_MS: 30 * 60 * 1000, // 情绪半衰期 30 分钟 → λ = ln2 / 半衰期
+  LAMBDA_PER_SEC: Math.LN2 / 1800, // 情绪衰减率（每秒）；1800 s = 半衰期 30 分钟
+  VEXP_DIM: 3,          // Vexp 的维度数，与 DIMS 的 v/a/d 一一对应
+  HALF_LIFE_MS: 30 * 60 * 1000, // 半衰期（毫秒），单测用它推时间
   TEMP_GAIN: 0.25,      // 温度增益：temperature += et.a * TEMP_GAIN
 };
-PERSONA_CONST.LAMBDA = Math.LN2 / PERSONA_CONST.HALF_LIFE_MS;
+PERSONA_CONST.LAMBDA = PERSONA_CONST.LAMBDA_PER_SEC / 1000; // 每毫秒，tick 里直接乘 dt
 
 const DIMS = ['v', 'a', 'd']; // valence / arousal / dominance，各取值 [-1, 1]
 const CLAMP = 1;
@@ -175,6 +180,26 @@ export function describeState(snap) {
   else if (d >= 0.4) parts.push('说话的底气足');
   if (!parts.length) return '';
   return parts.join('，') + '。';
+}
+
+// 1b) 风格提示（PERSONA_VISIBLE 用）：只翻成「怎么说」，不报数值、不写「我心情」。
+// 硬约束：≤60 字、只许出现中文字与标点（不出现阿拉伯数字）、只说说话方式。
+export function styleHintFromState(snap) {
+  const s = snap || freshState();
+  if (!s.turns) return '';
+  const { v = 0, a = 0, d = 0 } = s.et || {};
+  const vexp = Array.isArray(s.vexp) ? s.vexp : [0, 0, 0];
+  const longTilt = Number(vexp[1]) || 0; // 慢变量： arousal 的长期偏向
+  const parts = [];
+  if (a >= 0.35 || longTilt >= 0.35) parts.push('这会儿话密，句子可以更短更跳');
+  else if (a <= -0.35 || longTilt <= -0.35) parts.push('这会儿话少，能一句就一句，别铺开');
+  if (v >= 0.35) parts.push('语气松一点，别端着');
+  else if (v <= -0.35) parts.push('别硬撑热络，平着说');
+  if (d <= -0.4) parts.push('别争，顺着对方的话头走');
+  else if (d >= 0.4) parts.push('态度可以笃定些，少打商量');
+  if (!parts.length) return '';
+  const line = parts.join('；') + '。';
+  return line.length > 60 ? line.slice(0, 59) + '。' : line;
 }
 
 // 2) 温度建议：从当前基准推到「若开」的值——off 时只打日志，不改任何参数

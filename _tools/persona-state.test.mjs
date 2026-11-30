@@ -9,7 +9,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  createPersonaState, PERSONA_CONST, describeState, suggestTemperature, deltaFromTurn,
+  createPersonaState, PERSONA_CONST, describeState, styleHintFromState, suggestTemperature, deltaFromTurn,
 } from '../persona-state.mjs';
 
 const T0 = Date.UTC(2026, 10, 30, 7, 0, 0);
@@ -156,6 +156,36 @@ seed('half', { vexp: [0, 0, 0], et: { v: 0, a: 0.5, d: 0, at: T0 }, dmean: [0, 0
   check('delta 可按情绪层算', d.v < 0 && Number.isFinite(d.a) && Number.isFinite(d.d), JSON.stringify(d));
   const calm = deltaFromTurn({ reply: '好', user: '行' });
   check('delta 无信号时幅度小', Math.abs(calm.v) <= 0.2 && Math.abs(calm.a) <= 0.15, JSON.stringify(calm));
+}
+
+// ---------------------------------------------------------------- 10. 常量块 + 可见情绪（默认 off）
+{
+  check('ALPHA 是 0.97', PERSONA_CONST.ALPHA === 0.97, 'ALPHA=' + PERSONA_CONST.ALPHA);
+  check('BETA 是 0.15', PERSONA_CONST.BETA === 0.15, 'BETA=' + PERSONA_CONST.BETA);
+  check('VEXP_DIM 是 3', PERSONA_CONST.VEXP_DIM === 3, 'VEXP_DIM=' + PERSONA_CONST.VEXP_DIM);
+  check('LAMBDA 等于 ln2/1800 秒（换算成每毫秒）',
+    Math.abs(PERSONA_CONST.LAMBDA - Math.LN2 / 1800 / 1000) < 1e-18,
+    'LAMBDA=' + PERSONA_CONST.LAMBDA);
+  check('HALF_LIFE_MS 是 1800000', PERSONA_CONST.HALF_LIFE_MS === 1800000, 'HL=' + PERSONA_CONST.HALF_LIFE_MS);
+
+  check('中性状态不出风格提示', styleHintFromState(snapshot('nobody', T0)) === '',
+    JSON.stringify(styleHintFromState(snapshot('nobody', T0))));
+
+  seed('hint', { vexp: [0, 0.5, 0], et: { v: 0.4, a: 0.45, d: 0.1, at: T0 }, dmean: [0, 0, 0], dn: 5, turns: 5, updatedAt: T0 });
+  const hint = styleHintFromState(snapshot('hint', T0));
+  check('风格提示非空且 ≤60 字', hint.length > 0 && hint.length <= 60, hint);
+  check('风格提示不带数字', !/[0-9]/.test(hint), 'digits=' + (hint.match(/[0-9]/g) || []).join(''));
+  check('风格提示不写「我心情」', !hint.includes('我心情'), hint);
+
+  // off 不含人格提示：源码级守卫（进程里跑不了 on，只能钉代码形状）
+  const serverSrc = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  check('server.mjs 有 PERSONA_VISIBLE 守卫',
+    /if \(PERSONA_VISIBLE\) \{\s*\n\s*const hint = styleHintFromState\(personaSnap\);/.test(serverSrc),
+    'guard');
+  check('PERSONA_VISIBLE 默认 off（只在 === \'1\' 时为真）',
+    /const PERSONA_VISIBLE = process\.env\.PERSONA_VISIBLE === '1';/.test(serverSrc), 'default');
+  check('persona-state.mjs 里没有 vad 字段名',
+    !/vad/i.test(fs.readFileSync(new URL('../persona-state.mjs', import.meta.url), 'utf8')), 'vad=0');
 }
 
 await fsp.rm(root, { recursive: true, force: true }).catch(() => {});

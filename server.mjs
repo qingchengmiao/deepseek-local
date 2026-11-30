@@ -69,7 +69,7 @@ import { createLearnService } from './learn-service.mjs';
 import { createUserLearnService, buildOwnProfileText } from './user-learn.mjs';
 import { createVectorIndex } from './vector-index.mjs';
 import { createSelfTune, parseTuneBlock, stripTuneBlock, TUNE_INSTRUCTION } from './self-tune.mjs';
-import { createPersonaState, describeState, suggestTemperature, deltaFromTurn } from './persona-state.mjs';
+import { createPersonaState, describeState, styleHintFromState, suggestTemperature, deltaFromTurn } from './persona-state.mjs';
 import { isoWeek } from './qqgroup.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -88,6 +88,9 @@ const DATA = process.env.DSAPP_DATA ? path.resolve(process.env.DSAPP_DATA) : pat
 // off 时只算、只落盘、只打日志——不改 system prompt、不改温度、不改任何请求参数。
 // 数值（α / β / 半衰期 / 温度增益）全在 persona-state.mjs 的 PERSONA_CONST 里，别散落在这儿。
 const PERSONA_ON = process.env.PERSONA_STATE === 'on';
+// 人格可见层（默认 off）：on 才把状态翻成一句 ≤60 字的说法风格提示并进 styleParts。
+// off 时一个字符都不进 prompt —— 这一层必须能靠环境变量整体拿掉。
+const PERSONA_VISIBLE = process.env.PERSONA_VISIBLE === '1';
 const persona = createPersonaState({ dataDir: DATA, log: (...a) => { try { log(...a); } catch {} } });
 const CONV_DIR = path.join(DATA, 'conversations');
 const UPLOAD_DIR = path.join(DATA, 'uploads');
@@ -5853,6 +5856,11 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
     if (PERSONA_ON) meta.persona = { line: personaLine, arousal: personaSnap.et.a };
     else log(`[persona] 影子：这一轮的状态「${personaLine}」（off，未注入）`);
   }
+  // 可见层：只在 PERSONA_VISIBLE=1 时加一句「怎么说」，不带数字、不报心情。
+  if (PERSONA_VISIBLE) {
+    const hint = styleHintFromState(personaSnap);
+    if (hint) { styleParts.push(hint); meta.personaVisible = { chars: hint.length }; }
+  }
   const systemPrompt = [...styleParts, settings.selfTune === false ? '' : TUNE_INSTRUCTION, diaryText, ownPrompt, AI_EVENT_HINT, PERSONA_ON ? personaLine : ''].filter(Boolean).join('\n\n');
   if (systemPrompt) out.push({ role: 'system', content: systemPrompt });
   if (style) meta.style = style;
@@ -6868,7 +6876,7 @@ async function handleChat(req, res, presetBody) {
   const durationMs = now() - startedAt;
   const fullContent = (mode === 'continue' ? continueBase : '') + contentText;
   assistant.content = fullContent;
-  // 人格状态落盘：这一轮发生了什么，折成 vad 增量记进去。
+  // 人格状态落盘：这一轮发生了什么，折成 Vexp/Et 增量记进去。
   // off 也记——影子期要的就是这份数据；失败只打日志，绝不挡回复。
   try {
     const lastUserMsg = [...conv.messages].reverse().find(m => m && m.role === 'user');
