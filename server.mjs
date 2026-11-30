@@ -1449,22 +1449,42 @@ async function qqStatus() {
   };
 }
 
+/** QQ 的句号后处理：真人打字很少敲「。」——句末不加，句中的也换成逗号。
+ *  只作用于发到 QQ 的文本，正经对话框（/api/chat）一个字都不动。 */
+function qqDepunct(text) {
+  const lines = String(text == null ? '' : text).split('\n');
+  const out = lines.map(line => {
+    let s = line.trim();
+    // 行末吊着的句号 / 逗号 / 顿号 / 分号都去掉：「行吧。」→「行吧」
+    s = s.replace(/[。．，,、；;][ \t]*$/g, '');
+    // 剩下的句中句号换逗号：「我到了。你呢」→「我到了，你呢」
+    s = s.replace(/[。．]+/g, '，');
+    // 连续逗号收拾掉
+    s = s.replace(/[，,]{2,}/g, '，');
+    // 句中被逗号劈开的两段如果本来就是一句话，别留「，，」
+    s = s.replace(/[，,][ \t]*$/g, '');
+    return s;
+  });
+  return out.join('\n').trim();
+}
+
 /** 发一条到 QQ（私聊优先，有群号就发群） */
 async function qqSendText(text) {
   const settings = await loadSettings();
   const cfg = effQqConfig(settings);
-  if (!text || !String(text).trim()) throw new Error('内容为空');
+  const clean = qqDepunct(text);
+  if (!clean) throw new Error('内容为空');
   if (cfg.group) {
-    const r = await sendGroup(cfg, String(text));
+    const r = await sendGroup(cfg, clean);
     qqState.sent += 1;
-    qqRemember({ dir: 'out', text: String(text), messageId: String(r.message_id || ''), to: 'group:' + cfg.group });
-    evLog('qq', 'info', '发到 QQ 群 ' + cfg.group, String(text).slice(0, 500)).catch(() => {});
+    qqRemember({ dir: 'out', text: clean, messageId: String(r.message_id || ''), to: 'group:' + cfg.group });
+    evLog('qq', 'info', '发到 QQ 群 ' + cfg.group, clean.slice(0, 500)).catch(() => {});
     return { ok: true, to: 'group', group: cfg.group, messageId: String(r.message_id || '') };
   }
-  const r = await sendPrivate(cfg, String(text));
+  const r = await sendPrivate(cfg, clean);
   qqState.sent += 1;
-  qqRemember({ dir: 'out', text: String(text), messageId: String(r.message_id || ''), to: 'private:' + cfg.uid });
-  evLog('qq', 'info', '发到 QQ（' + (cfg.uid || '?') + '）', String(text).slice(0, 500)).catch(() => {});
+  qqRemember({ dir: 'out', text: clean, messageId: String(r.message_id || ''), to: 'private:' + cfg.uid });
+  evLog('qq', 'info', '发到 QQ（' + (cfg.uid || '?') + '）', clean.slice(0, 500)).catch(() => {});
   return { ok: true, to: 'private', uid: cfg.uid, messageId: String(r.message_id || '') };
 }
 
