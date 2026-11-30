@@ -131,7 +131,10 @@ export async function detectBackend({ timeoutMs = 20000 } = {}) {
       tried.push({ kind, ok: true, ms: Date.now() - t0 });
       return { kind, gpu, ms: Date.now() - t0, tried, llama };
     } catch (err) {
-      tried.push({ kind, ok: false, ms: Date.now() - t0, error: err?.name || String(err) });
+      // 只记 err?.name 会把「找不到 DLL / 二进制不兼容 / 缺依赖包」全压成 "Error"，
+      // 排查时等于没有信息。这里保留 name + message（截断，别把整段堆栈写进 status）。
+      const detail = String(err?.message || err?.cause?.message || err || 'unknown').slice(0, 300);
+      tried.push({ kind, ok: false, ms: Date.now() - t0, error: `${err?.name || 'Error'}: ${detail}` });
     } finally {
       // 探测成功的那一次保留 llama 实例给调用方；失败的这里没有实例
       if (llama && tried[tried.length - 1].ok) {
