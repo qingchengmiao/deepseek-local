@@ -5844,13 +5844,34 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
     const emotionUrl = process.env.EMOTION_URL || 'http://127.0.0.1:8789';
     const probeText = String(lastUser?.content || '').slice(0, 300);
     if (probeText) {
-      try {
-        const er = await fetch(`${emotionUrl}/emotion/analyze`, {
+      // 冷启动缺口：8789 起来后要 encode 352 张卡才应答 /health ok，实测 1692ms，
+      // 而这里只等 1500ms —— 服务刚起的一两秒里 8787 会静默 fail-open：
+      // 没有危机流程、没有热线尾注，用户侧完全看不出来。
+      // 所以网络级失败（连不上 / 超时 / 连接被断）重试一次，间隔 800ms，总预算 2500ms；
+      // HTTP 错误不重试（那是它自己回的，重试也一样）。稳态 1–10ms 的路径只多一次判断。
+      const EMO_TIMEOUT = 1500, EMO_GAP = 800, EMO_BUDGET = 2500;
+      const emoT0 = Date.now();
+      const emoFetch = () => {
+        const left = EMO_BUDGET - (Date.now() - emoT0);
+        if (left <= 0) throw new Error('情绪层预算用完');
+        // 第二次哪怕只剩几十毫秒也要真试一下：8789 一加载完就是 1–10ms 应答，
+        // 卡在「预算差额不够」上直接放弃，等于白重试一次。
+        return fetch(`${emotionUrl}/emotion/analyze`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ messages: [{ role: 'user', content: probeText }], convId: String(conv.id || '') }),
-          signal: AbortSignal.timeout(1500),
+          signal: AbortSignal.timeout(Math.min(EMO_TIMEOUT, Math.max(left, 400))),
         });
+      };
+      try {
+        let er;
+        try {
+          er = await emoFetch();
+        } catch (e1) {
+          await sleep(EMO_GAP);
+          er = await emoFetch();
+          meta.warnings.push('情绪层第一次没应答（' + (e1?.message || '网络错') + '），重试成功');
+        }
         if (er.ok) {
           const ev = await er.json();
           meta.emotion = {
