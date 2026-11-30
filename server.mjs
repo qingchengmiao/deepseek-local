@@ -69,6 +69,7 @@ import { createLearnService } from './learn-service.mjs';
 import { createUserLearnService, buildOwnProfileText } from './user-learn.mjs';
 import { createVectorIndex } from './vector-index.mjs';
 import { createSelfTune, parseTuneBlock, stripTuneBlock, TUNE_INSTRUCTION } from './self-tune.mjs';
+import { createPersonaState, describeState, suggestTemperature, deltaFromTurn } from './persona-state.mjs';
 import { isoWeek } from './qqgroup.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -82,6 +83,12 @@ const PUBLIC = path.join(ROOT, 'public');
 // 同一条消息被回了两次、两种口吻（8787 写 c_mEslcTXCJoga，8899 写 c_eG46Lky50h42）。
 const SANDBOX = process.env.DSAPP_SANDBOX === '1';
 const DATA = process.env.DSAPP_DATA ? path.resolve(process.env.DSAPP_DATA) : path.join(ROOT, SANDBOX ? 'data-sandbox' : 'data');
+
+// 人格状态（Vexp / Et）：**默认 off**，等用户拍板后再开。
+// off 时只算、只落盘、只打日志——不改 system prompt、不改温度、不改任何请求参数。
+// 数值（α / β / 半衰期 / 温度增益）全在 persona-state.mjs 的 PERSONA_CONST 里，别散落在这儿。
+const PERSONA_ON = process.env.PERSONA_STATE === 'on';
+const persona = createPersonaState({ dataDir: DATA, log: (...a) => { try { log(...a); } catch {} } });
 const CONV_DIR = path.join(DATA, 'conversations');
 const UPLOAD_DIR = path.join(DATA, 'uploads');
 const INDEX_FILE = path.join(CONV_DIR, 'index.json');
@@ -5834,7 +5841,19 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
   let diaryText = '';
   try { diaryText = await diaryApi().readForPrompt({ days: 3, maxChars: 2600 }); } catch (e) { meta.warnings.push('日程表没读出来：' + e.message); }
   if (diaryText) meta.diary = { chars: diaryText.length };
-  const systemPrompt = [...styleParts, settings.selfTune === false ? '' : TUNE_INSTRUCTION, diaryText, ownPrompt, AI_EVENT_HINT].filter(Boolean).join('\n\n');
+  // 人格状态（Vexp / Et）：off 时只读、只打影子日志，一个字都不进 prompt。
+  // on 时才把这行合进 system（≤60 字，不带数字）——开关在 PERSONA_ON。
+  let personaSnap = null;
+  let personaLine = '';
+  try {
+    personaSnap = persona.snapshot(conv.id);
+    personaLine = describeState(personaSnap);
+  } catch (e) { meta.warnings.push('人格状态没读出来：' + e.message); }
+  if (personaLine) {
+    if (PERSONA_ON) meta.persona = { line: personaLine, arousal: personaSnap.et.a };
+    else log(`[persona] 影子：这一轮的状态「${personaLine}」（off，未注入）`);
+  }
+  const systemPrompt = [...styleParts, settings.selfTune === false ? '' : TUNE_INSTRUCTION, diaryText, ownPrompt, AI_EVENT_HINT, PERSONA_ON ? personaLine : ''].filter(Boolean).join('\n\n');
   if (systemPrompt) out.push({ role: 'system', content: systemPrompt });
   if (style) meta.style = style;
 
@@ -6450,6 +6469,24 @@ async function handleChat(req, res, presetBody) {
     if (tune.on) tune.label = `${tune.label || ''}·自我调整`.replace(/^·/, '');
   }
   ctxMeta.tune = { on: !!tune.on, temperature: tune.temperature, base: tune.base, label: tune.label || '', tags: tune.tags || [] };
+  // 人格状态 → 温度：off 时只打一行「若开会变成多少」，payload.temperature 一个字节都不动。
+  // on 时才真改：tune.on 走 ctxMeta.tune.temperature（见 payload 那行），否则落到 ctxSettings。
+  {
+    let sug = null;
+    try { sug = suggestTemperature(tune.temperature, persona.snapshot(conv.id)); } catch (e) { log('[persona] 温度换算算不出来：' + e.message); }
+    if (sug && sug.to !== sug.from) {
+      if (PERSONA_ON) {
+        tune.temperature = sug.to;
+        ctxMeta.tune.temperature = sug.to;
+        ctxMeta.tune.arousal = sug.arousal;
+        if (!ctxMeta.tune.on) { ctxSettings.temperature = sug.to; ctxMeta.tune.temperature = sug.to; }
+        else ctxMeta.tune.temperature = sug.to;
+        log(`[persona] 这一轮温度 ${sug.from} → ${sug.to}（arousal=${sug.arousal}）`);
+      } else {
+        log(`[persona] 影子：温度若开会从 ${sug.from} 变 ${sug.to}`);
+      }
+    }
+  }
   if (tune.on && tune.prompt) {
     ctxMeta.tune.applied = true;
     // 并进开头连续的 system 区里（最后一条），不再单开一条——
@@ -6603,6 +6640,14 @@ async function handleChat(req, res, presetBody) {
   const endpoint = mode === 'continue' ? betaChat : chat;
 
   var payloadJson = JSON.stringify(payload);
+  // 只读诊断：PERSONA_DEBUG=1 时打一行「这轮实际发出去的温度 + system 文本哈希」。
+  // 用来证明 PERSONA_STATE=off 时同一输入两次请求逐字节相同。默认关，不写文件。
+  if (process.env.PERSONA_DEBUG === '1') {
+    const sysText = (payload.messages || []).filter(m => m && m.role === 'system').map(m => String(m.content || '')).join('\n\n');
+    const sysSha = crypto.createHash('sha256').update(sysText).digest('hex').slice(0, 16);
+    const bodySha = crypto.createHash('sha256').update(payloadJson).digest('hex').slice(0, 16);
+    console.log(`[payload] temperature=${payload.temperature} system_sha256=${sysSha} body_sha256=${bodySha} bytes=${Buffer.byteLength(payloadJson)}`);
+  }
   var payloadBytes = Buffer.byteLength(payloadJson);
   let upstream;
   try {
@@ -6787,6 +6832,15 @@ async function handleChat(req, res, presetBody) {
   const durationMs = now() - startedAt;
   const fullContent = (mode === 'continue' ? continueBase : '') + contentText;
   assistant.content = fullContent;
+  // 人格状态落盘：这一轮发生了什么，折成 vad 增量记进去。
+  // off 也记——影子期要的就是这份数据；失败只打日志，绝不挡回复。
+  try {
+    const lastUserMsg = [...conv.messages].reverse().find(m => m && m.role === 'user');
+    const em = ctxMeta.emotion || {};
+    const delta = deltaFromTurn({ route: em.route, tier: em.tier, score: em.score, reply: fullContent, user: lastUserMsg?.content });
+    const snapAfter = await persona.tick(conv.id, { delta, at: now() });
+    log(`[persona] 落盘 ${persona.fileOf(conv.id)} turns=${snapAfter.turns} et.a=${snapAfter.et.a.toFixed(3)}（${PERSONA_ON ? 'on' : 'off 影子'}）`);
+  } catch (e) { log('[persona] 落盘失败：' + (e && e.message)); }
   if (reasoningText) assistant.reasoning = reasoningText;
   assistant.model = model;
   if (usage) assistant.usage = usage;
