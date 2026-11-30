@@ -70,6 +70,7 @@ import { createUserLearnService, buildOwnProfileText } from './user-learn.mjs';
 import { createVectorIndex } from './vector-index.mjs';
 import { createSelfTune, parseTuneBlock, stripTuneBlock, TUNE_INSTRUCTION } from './self-tune.mjs';
 import { createPersonaState, describeState, styleHintFromState, suggestTemperature, deltaFromTurn } from './persona-state.mjs';
+import { createPersonaDims } from './persona-dims.mjs';
 import { isoWeek } from './qqgroup.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -92,6 +93,11 @@ const PERSONA_ON = process.env.PERSONA_STATE === 'on';
 // off 时一个字符都不进 prompt —— 这一层必须能靠环境变量整体拿掉。
 const PERSONA_VISIBLE = process.env.PERSONA_VISIBLE === '1';
 const persona = createPersonaState({ dataDir: DATA, log: (...a) => { try { log(...a); } catch {} } });
+// 心理三维（v 效价 / a 唤醒 / d 掌控，默认 off）：on 才读写 DATA/persona-dims/；
+// shadow=1 只算不注入，逐轮 append persona-dims-shadow.jsonl；off 一个字节都不写。
+// 三路 Δ 各有独立来源，互不共用中间量——见 persona-dims.mjs 的 deltasFromTurn。
+const PERSONA_DIMS_MODE = process.env.PERSONA_DIMS === 'on' ? 'on' : (process.env.PERSONA_DIMS_SHADOW === '1' ? 'shadow' : 'off');
+const personaDims = createPersonaDims({ dataDir: DATA, mode: PERSONA_DIMS_MODE, log: (...a) => { try { log(...a); } catch {} } });
 const CONV_DIR = path.join(DATA, 'conversations');
 const UPLOAD_DIR = path.join(DATA, 'uploads');
 const INDEX_FILE = path.join(CONV_DIR, 'index.json');
@@ -5907,6 +5913,7 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
             route: ev.route, tier: ev.tier || '', reason: ev.reason || '',
             score: ev.score || 0, card: ev.cardId || '',
             hold: Number(ev.riskHoldLeft || 0),
+            vad: ev.vad && typeof ev.vad === 'object' ? { v: Number(ev.vad.v) || 0, a: Number(ev.vad.a) || 0, d: Number(ev.vad.d) || 0 } : null,
           };
           // 热线尾注：不在流式里现拼，先在服务端算好放这儿，正文流结束后再补一个 content 事件
           if (ev.footer) {
@@ -6887,6 +6894,19 @@ async function handleChat(req, res, presetBody) {
     const snapAfter = await persona.tick(conv.id, { delta, at: now() });
     log(`[persona] 落盘 ${persona.fileOf(conv.id)} turns=${snapAfter.turns} et.a=${snapAfter.et.a.toFixed(3)}（${PERSONA_ON ? 'on' : 'off 影子'}）`);
   } catch (e) { log('[persona] 落盘失败：' + (e && e.message)); }
+  // 心理三维：影子期只算不注入；off 时 tick 直接 return null，不读不写。
+  try {
+    const emDims = ctxMeta.emotion || {};
+    const lastUserDims = [...conv.messages].reverse().find(m => m && m.role === 'user');
+    const dimsOut = await personaDims.tick(conv.id, {
+      vad: emDims.vad || null, route: emDims.route, tier: emDims.tier,
+      score: emDims.score, userText: lastUserDims?.content, at: now(),
+    });
+    if (dimsOut) {
+      const s2 = dimsOut.state;
+      log(`[persona-dims] ${PERSONA_DIMS_MODE} v=${s2.v.toFixed(3)} a=${s2.a.toFixed(3)} d=${s2.d.toFixed(3)} turns=${s2.turns}`);
+    }
+  } catch (e) { log('[persona-dims] 落盘失败：' + (e && e.message)); }
   if (reasoningText) assistant.reasoning = reasoningText;
   assistant.model = model;
   if (usage) assistant.usage = usage;
