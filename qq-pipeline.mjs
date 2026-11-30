@@ -154,8 +154,10 @@ export function qqStages(d) {
         const conv = await qqConversation();
         ctx.conv = conv;
         for (const { item, ask, atts } of ctx.work) {
+          let stage = 'generate';
           try {
             const res = await chatOnce(conv, ask, ctx.settings, { attachments: atts, relay: item, mobile: true });
+            stage = 'send';
             // 一条回完就一条发出去。以前这里按 qqSemanticParts 把回答拆成最多 3 段、每段隔 700ms，
             // 手机上看着像两三个人接连说话，同一句回答被读成两种口气。
             // 真机 2026-11-30 11:36 实测：sent=3 就是这么来的。
@@ -164,9 +166,15 @@ export function qqStages(d) {
             if (sent) ids.push(sent);
             ctx.outs.push({ messageId: item.messageId, answer: res.answer.slice(0, 120), parts: 1, sentIds: ids });
           } catch (e) {
-            state.lastError = '回复失败：' + e.message;
-            qqRemember({ dir: 'error', text: e.message });
-            log('[QQ] 回复失败：' + e.message);
+            // 光记一句「fetch failed」分不清是模型接口挂了还是 NapCat 断了：
+            // 2026-11-30 11:43 那次，事后只能靠 events.jsonl 里 QQ 掉线/回来两条线猜。
+            // 所以带上「生成还是发送」以及底层 cause（DNS / ECONNRESET / 超时都在这）。
+            const cause = e?.cause ? [e.cause.code, e.cause.message].filter(Boolean).join(' ') : '';
+            const brief = [e?.message || String(e), cause ? '（' + cause + '）' : ''].join('');
+            const full = stage + ':' + brief;
+            state.lastError = '回复失败：' + full;
+            qqRemember({ dir: 'error', text: full });
+            log('[QQ] 回复失败：' + full);
           }
         }
       },
