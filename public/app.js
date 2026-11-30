@@ -174,6 +174,29 @@ function applyTheme(theme) {
 
 function renderSidebar() {
   const list = $('#convList');
+  const bulkMode = S.bulk;
+  if (bulkMode && bulkMode.on) {
+    const src = String(bulkMode.source || '');
+    const items = S.conversations.filter((c) => {
+      const s = String(c.source || 'local');
+      if (!src) return true;
+      if (src === 'qq') return s === 'qq';
+      if (src === 'import') return s.startsWith('import');
+      return s !== 'qq' && !s.startsWith('import');
+    });
+    if (!items.length) {
+      list.innerHTML = '<div class="side-empty">这个来源下没有会话</div>';
+      return;
+    }
+    list.innerHTML = items.map((c) => {
+      const on = bulkMode.sel.has(c.id);
+      return '<div class="conv-item bulk' + (on ? ' picked' : '') + '" data-id="' + esc(c.id) + '">'
+        + '<input type="checkbox" class="bulk-ck" data-id="' + esc(c.id) + '"' + (on ? ' checked' : '') + '>'
+        + '<span class="t"><span class="t-title">' + esc(c.title || '未命名') + '</span>'
+        + '<span class="t-time">' + esc((c.source === 'qq' ? 'QQ' : String(c.source || '本地').startsWith('import') ? '导入' : '本地') + ' · ' + (c.messageCount || 0) + ' 条') + '</span></span></div>';
+    }).join('');
+    return;
+  }
   if (S.searchHits) return renderHits();
   if (!S.conversations.length) {
     list.innerHTML = '<div class="side-empty">还没有对话<br>点上面「新建对话」，或把导出的压缩包直接拖进窗口</div>';
@@ -3314,6 +3337,109 @@ function bindEvents() {
   $('#skillsNavBtn').addEventListener('click', openSkillsPage);
 $('#learnNavBtn').addEventListener('click', openLearnPage);
 $('#eventsNavBtn').addEventListener('click', openEventsPage);
+  /* ---- 批量管理会话（多选删除 / 置顶 / 导出 + 按来源筛选） ---- */
+  S.bulk = S.bulk || { on: false, sel: new Set(), source: '' };
+  const paintBulkCount = () => {
+    const el = $('#bulkCount');
+    if (el) el.textContent = S.bulk.sel.size + ' / ' + S.conversations.length;
+    const all = $('#bulkAll');
+    if (all) all.checked = S.bulk.sel.size > 0 && S.bulk.sel.size === S.conversations.filter((c) => {
+      const s = String(c.source || 'local');
+      if (!S.bulk.source) return true;
+      if (S.bulk.source === 'qq') return s === 'qq';
+      if (S.bulk.source === 'import') return s.startsWith('import');
+      return s !== 'qq' && !s.startsWith('import');
+    }).length;
+  };
+  const setBulkMode = (on) => {
+    S.bulk.on = !!on;
+    if (!on) S.bulk.sel.clear();
+    $('#bulkBar')?.classList.toggle('hidden', !on);
+    $('#bulkBtn')?.classList.toggle('on', !!on);
+    renderSidebar();
+    paintBulkCount();
+  };
+  $('#bulkBtn')?.addEventListener('click', () => setBulkMode(!S.bulk.on));
+  $('#bulkAll')?.addEventListener('change', (e) => {
+    const src = String(S.bulk.source || '');
+    const items = S.conversations.filter((c) => {
+      const s = String(c.source || 'local');
+      if (!src) return true;
+      if (src === 'qq') return s === 'qq';
+      if (src === 'import') return s.startsWith('import');
+      return s !== 'qq' && !s.startsWith('import');
+    });
+    S.bulk.sel = new Set(e.target.checked ? items.map((c) => c.id) : []);
+    renderSidebar();
+    paintBulkCount();
+  });
+  $('#bulkSource')?.addEventListener('change', (e) => {
+    S.bulk.source = String(e.target.value || '');
+    S.bulk.sel.clear();
+    renderSidebar();
+    paintBulkCount();
+  });
+  $('#convList')?.addEventListener('change', (e) => {
+    const cb = e.target.closest('.bulk-ck');
+    if (!cb) return;
+    const id = cb.getAttribute('data-id');
+    if (!id) return;
+    if (cb.checked) S.bulk.sel.add(id); else S.bulk.sel.delete(id);
+    cb.closest('.conv-item')?.classList.toggle('picked', cb.checked);
+    paintBulkCount();
+  });
+  const bulkAction = async (action) => {
+    const ids = [...S.bulk.sel];
+    if (!ids.length) { alert('先勾选会话'); return; }
+    if (action === 'delete' && !confirm('删掉这 ' + ids.length + ' 个会话？删了就找不回来了。')) return;
+    try {
+      const r = await api('/api/conversations/bulk', { method: 'POST', body: { ids, action } });
+      if (r && r.conversations) S.conversations = r.conversations;
+      if (r && Array.isArray(r.failed) && r.failed.length) alert('有 ' + r.failed.length + ' 个没成功');
+      if (action === 'delete') S.bulk.sel.clear();
+      renderSidebar();
+      paintBulkCount();
+    } catch (err) { alert('失败：' + (err && err.message || err)); }
+  };
+  $('#bulkPin')?.addEventListener('click', () => bulkAction('pin'));
+  $('#bulkUnpin')?.addEventListener('click', () => bulkAction('unpin'));
+  $('#bulkDelete')?.addEventListener('click', () => bulkAction('delete'));
+  $('#bulkExport')?.addEventListener('click', async () => {
+    const ids = [...S.bulk.sel];
+    if (!ids.length) { alert('先勾选会话'); return; }
+    try {
+      const res = await fetch('/api/conversations/export', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, format: 'both' }),
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const blob = await res.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'conversations-' + new Date().toISOString().slice(0, 10) + '.zip';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 3000);
+    } catch (err) { alert('导出失败：' + (err && err.message || err)); }
+  });
+  $('#personaNavBtn')?.addEventListener('click', () => openPersonaPage());
+  // 人格插件总开关（五件一体：dims / seed / matrix / presets / 气泡）
+  const packBtn = $('#personaPackBtn');
+  if (packBtn) {
+    const paintPack = (on) => {
+      packBtn.classList.toggle('on', !!on);
+      packBtn.title = on ? '人格插件：已开（点一下关）' : '人格插件：五件一体（点一下开 / 关）';
+    };
+    paintPack(!!(S.settings && S.settings.personaPlugin));
+    packBtn.addEventListener('click', async () => {
+      const next = !(S.settings && S.settings.personaPlugin);
+      S.settings = S.settings || {};
+      S.settings.personaPlugin = next;
+      paintPack(next);
+      try { await api('/api/settings', { method: 'PUT', body: { personaPlugin: next } }); }
+      catch { S.settings.personaPlugin = !next; paintPack(!next); }
+    });
+  }
   $('#pageBack').addEventListener('click', () => setView('chat'));
   $('#pageBackBtn').addEventListener('click', () => setView('chat'));
 
@@ -3680,6 +3806,7 @@ async function loadCalendarState() {
 /* ------------------------------------------------------------------ 整页视图 */
 
 const VIEW_TITLES = {
+  persona: '人格插件',
   chat: '', day: '日历 · 时钟', qq: 'QQ 通道', plugins: '插件与通道', import: '导入对话', skills: '技能包', learn: '自学习', events: '事件记录', settings: '设置',
 };
 
@@ -3783,7 +3910,7 @@ function setView(view) {
   S.view = view;
   $('#chatView').classList.toggle('hidden', view !== 'chat');
   $('#pageView').classList.toggle('hidden', view === 'chat');
-  for (const [id, v] of [['clockBtn', 'day'], ['qqNavBtn', 'qq'], ['pluginsBtn', 'plugins'], ['importNavBtn', 'import'], ['skillsNavBtn', 'skills'], ['learnNavBtn', 'learn'], ['eventsNavBtn', 'events'], ['settingsBtn', 'settings']]) {
+  for (const [id, v] of [['clockBtn', 'day'], ['qqNavBtn', 'qq'], ['pluginsBtn', 'plugins'], ['importNavBtn', 'import'], ['skillsNavBtn', 'skills'], ['learnNavBtn', 'learn'], ['eventsNavBtn', 'events'], ['personaNavBtn', 'persona'], ['settingsBtn', 'settings']]) {
     $('#' + id)?.classList.toggle('on', view === v);
   }
   document.title = view === 'chat' ? 'DeepSeek Local' : `${VIEW_TITLES[view] || ''} · DeepSeek Local`;
@@ -3805,6 +3932,77 @@ function pageShell(title, sub, html, viewKey) {
   const close = () => setView('chat');
   return { body: wrap, host: body, close };
 }
+
+
+async function openPersonaPage() {
+  const { body } = pageShell('人格插件', '五件一体：状态层 / 种子 / 矩阵 / 预设 / 气泡。这里只调三个有限档位 —— 总开关、提示条数、气泡多少；其它只看不改。', null, 'persona');
+  const fmt = (v, d = 2) => (typeof v === 'number' && isFinite(v) ? v.toFixed(d) : '—');
+  const pct = (v) => Math.round(Math.max(0, Math.min(1, Number(v) || 0)) * 100);
+  const bar = (v) => '<div class="pp-bar"><i style="width:' + pct(v) + '%"></i></div>';
+  const GEARS = {
+    hints: [['0', '不加'], ['1', '1 条'], ['2', '2 条'], ['3', '3 条']],
+    bubbles: [['off', '不拆'], ['light', '轻 ≤2'], ['normal', '中 ≤3'], ['many', '多 ≤5']],
+  };
+  const segRow = (key, cur, on) => '<div class="pp-seg-row"><span class="pp-seg-lb">'
+    + (key === 'hints' ? '提示条数' : '气泡') + '</span><div class="pp-seg' + (on ? '' : ' pp-dis') + '">'
+    + GEARS[key].map((g) => '<button type="button" class="pp-opt' + (String(cur) === g[0] ? ' on' : '') + '" data-gear="' + key + '" data-val="' + g[0] + '"' + (on ? '' : ' disabled') + '>' + g[1] + '</button>').join('')
+    + '</div></div>';
+  const trait = (label, v) => '<div class="pp-trait"><span class="pp-tl">' + label + '</span>' + bar(v) + '<span class="pp-tv">' + fmt(v) + '</span></div>';
+  const fileRow = (f) => '<div class="pp-file"><span class="pp-dot' + (f.ok ? ' ok' : '') + '"></span><span class="pp-fn">' + esc(f.file) + '</span><span class="pp-fb">' + (f.ok ? f.bytes.toLocaleString() + ' B' : '缺') + '</span></div>';
+  const paint = async () => {
+    let st = null;
+    let err = '';
+    try { st = await api('/api/persona/status'); } catch (e) { err = String((e && e.message) || e); }
+    if (!st) { body.innerHTML = '<div class="sub">拿不到状态：' + esc(err || '未知错误') + '</div>'; return; }
+    const on = !!st.on;
+    const cfg = st.settings || {};
+    const last = (st.shadow && st.shadow.last) || null;
+    const seed = (last && last.seed) || null;
+    const preset = (last && last.preset) || null;
+    const matrix = (last && last.matrix) || null;
+    const hints = (st.shadow && st.shadow.recentHints) || [];
+    const pLabel = preset ? (preset.state === 'unknown' ? '未定' : (preset.label || preset.id || preset.state)) : '还没判';
+    const pSub = preset ? (preset.state === 'unknown' ? '方向分不出来（' + esc(preset.reason || 'flat') + '），不硬套一个' : '状态 ' + esc(preset.state || '')) : '同一会话攒够信号才判，通常第 6 轮起';
+    body.innerHTML = ''
+      + '<div class="pp-head card-block"><div class="pp-hl"><div class="pp-name">人格插件 <span class="pp-pill' + (on ? ' on' : '') + '">' + (on ? '已开' : '已关') + '</span></div>'
+      + '<div class="sub">关着时请求体逐字节不变。开着时五件按同一轮状态各出一点风格提示；危机路由一律不加。</div></div>'
+      + '<label class="pp-switch"><input type="checkbox" id="personaPageSwitch"' + (on ? ' checked' : '') + '><i></i></label></div>'
+      + '<div class="card-block"><h4>档位</h4>'
+      + segRow('hints', cfg.personaHints, on)
+      + segRow('bubbles', cfg.personaBubbles, on)
+      + '<div class="sub">只有这几档，没有滑杆。提示条数 = 每轮最多塞几条风格提示；气泡 = 一条回复最多拆成几条（危机与热线不拆）。</div></div>'
+      + '<div class="card-block"><h4>实时状态' + (last ? '' : '（还没有影子行）') + '</h4>'
+      + (seed ? trait('主动', seed.assertive) + trait('热乎', seed.warm) + trait('直', seed.blunt) + trait('爱闹', seed.playful) : '<div class="sub">种子还没收口</div>')
+      + '<div class="pp-kv"><span>置信度</span>' + bar(seed && seed.conf) + '<span class="pp-tv">' + fmt(seed && seed.conf) + '</span></div>'
+      + '<div class="pp-preset"><div><b>' + esc(pLabel) + '</b><div class="sub">' + pSub + '</div></div>'
+      + '<div class="pp-pbar">' + bar(preset && preset.simC) + '<span class="sub">相似 ' + fmt(preset && preset.simC) + ' · 差 ' + fmt(preset && preset.margin) + '</span></div></div>'
+      + '<div class="pp-kv"><span>矩阵范数</span><span class="pp-tv">' + (matrix ? fmt(matrix.norm, 4) : '—') + '</span></div>'
+      + '<div class="pp-kv"><span>影子行数</span><span class="pp-tv">' + (st.shadow ? st.shadow.lines : 0) + ' 行</span></div></div>'
+      + '<div class="card-block"><h4>五件就位</h4>' + (st.files || []).map(fileRow).join('') + '</div>'
+      + '<div class="card-block"><h4>最近提示</h4>'
+      + (hints.length ? hints.map((h, i) => '<div class="pp-hint"><span class="pp-idx">' + (i + 1) + '</span><span>' + esc(h) + '</span></div>').join('') : '<div class="sub">还没有——开着用几轮才会出现</div>')
+      + '</div>'
+      + '<div class="sub">影子文件：' + esc((st.shadow && st.shadow.file) || '') + '</div>';
+  };
+  body.addEventListener('change', async (e) => {
+    if (!e.target || e.target.id !== 'personaPageSwitch') return;
+    const on = !!e.target.checked;
+    await toggleSetting('personaPlugin', on);
+    const btn = $('#personaPackBtn');
+    if (btn) { btn.classList.toggle('on', on); btn.title = on ? '人格插件：已开（点一下关）' : '人格插件：五件一体（点一下开 / 关）'; }
+    await paint();
+  });
+  body.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-gear]');
+    if (!b || b.disabled) return;
+    const key = b.dataset.gear;
+    const payload = key === 'hints' ? { personaHints: Number(b.dataset.val) } : { personaBubbles: b.dataset.val };
+    try { await api('/api/settings', { method: 'PUT', body: payload }); } catch (err) { toast('没存上：' + ((err && err.message) || err)); }
+    await paint();
+  });
+  await paint();
+}
+
 
 async function openDayPage() {
   DAY.view = DAY.view || new Date();

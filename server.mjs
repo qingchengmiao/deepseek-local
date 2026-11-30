@@ -71,6 +71,53 @@ import { createVectorIndex } from './vector-index.mjs';
 import { createSelfTune, parseTuneBlock, stripTuneBlock, TUNE_INSTRUCTION } from './self-tune.mjs';
 import { createPersonaState, describeState, styleHintFromState, suggestTemperature, deltaFromTurn } from './persona-state.mjs';
 import { createPersonaDims } from './persona-dims.mjs';
+import { splitBubbles, bubblesEnabled } from './reply-bubbles.mjs';
+import { wireOn, styleHints as sandboxStyleHints, bubblesFor as sandboxBubblesFor } from './sandbox-wire.mjs';
+
+// 气泡投递（默认 off）：只有 REPLY_BUBBLES=1 **且** 沙盒路径才拆；间隔走固定序列，不用随机，便于复现。
+const QQ_BUBBLE_GAPS = [400, 900, 400, 900];
+function bubblesWired() {
+  if (personaPackOn()) return true;
+  if (!bubblesEnabled(process.env)) return false;
+  return process.env.DSAPP_SANDBOX === '1' || process.env.SANDBOX_WIRE === '1';
+}
+// 投递前算气泡：SANDBOX_WIRE=1 时走 sandbox-wire 的 bubblesFor（crisis 自己会拒拆），
+// 否则仍是原来那套 splitBubbles —— off 时逐字节不变。
+function deliveryBubbles(text, routeKind) {
+  let out = null;
+  if (wireOn()) {
+    try {
+      const bs = sandboxBubblesFor(String(text || ''), { route: routeKind || '' });
+      if (Array.isArray(bs)) out = bs;
+    } catch (e) { log('[sandbox-wire] 气泡算失败，退回原逻辑：' + (e && e.message)); }
+  }
+  if (!out) out = splitBubbles(String(text || ''), { route: routeKind || '' });
+  const cap = bubbleCapOf();
+  if (cap > 0 && Array.isArray(out) && out.length > cap) out = out.slice(0, cap);
+  return out;
+}
+// ---- 人格插件总开关（一个插件，五个部件：dims / seed / matrix / presets / bubbles）
+// 唯一权威：settings.json 的 personaPlugin（前端左下角「人格」按钮一键开 / 关），默认 off。
+// SANDBOX_WIRE=1 仍然优先（测试通道）。任一为真 → 五件一起上；全假 → 逐字节回到旧行为。
+let personaPackState = false;
+function personaPackOn() {
+  return process.env.SANDBOX_WIRE === '1' || personaPackState === true;
+}
+let personaPackCfg = { hints: 2, bubbles: 'normal' };
+function syncPersonaPack(settings) {
+  personaPackState = !!(settings && settings.personaPlugin === true);
+  if (!settings) return;
+  const h = Number(settings.personaHints);
+  personaPackCfg = {
+    hints: Number.isFinite(h) ? Math.max(0, Math.min(3, Math.floor(h))) : 2,
+    bubbles: ['off', 'light', 'normal', 'many'].includes(String(settings.personaBubbles)) ? String(settings.personaBubbles) : 'normal',
+  };
+}
+// 气泡档位 → 最多几条。0 = 不限（不是人格插件这条通道，保持原样）。
+function bubbleCapOf() {
+  if (!personaPackOn() || process.env.SANDBOX_WIRE === '1') return 0;
+  return { off: 1, light: 2, normal: 3, many: 5 }[personaPackCfg.bubbles] || 3;
+}
 import { isoWeek } from './qqgroup.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -101,6 +148,87 @@ const personaDims = createPersonaDims({ dataDir: DATA, mode: PERSONA_DIMS_MODE, 
 const CONV_DIR = path.join(DATA, 'conversations');
 const UPLOAD_DIR = path.join(DATA, 'uploads');
 const INDEX_FILE = path.join(CONV_DIR, 'index.json');
+/* ---- 批量导出：极小 ZIP 打包（store 模式，不引第三方包） ---- */
+function bulkCrc32(buf) {
+  if (!bulkCrc32.table) {
+    const t = new Int32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      t[i] = c;
+    }
+    bulkCrc32.table = t;
+  }
+  let crc = -1;
+  for (let i = 0; i < buf.length; i++) crc = (crc >>> 8) ^ bulkCrc32.table[(crc ^ buf[i]) & 0xff];
+  return (crc ^ -1) >>> 0;
+}
+function bulkZip(entries) {
+  const parts = [];
+  const central = [];
+  let offset = 0;
+  for (const e of entries) {
+    const name = Buffer.from(e.name, 'utf8');
+    const data = Buffer.isBuffer(e.data) ? e.data : Buffer.from(String(e.data), 'utf8');
+    const crc = bulkCrc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x21, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    local.writeUInt16LE(0, 28);
+    parts.push(local, name, data);
+    const cent = Buffer.alloc(46);
+    cent.writeUInt32LE(0x02014b50, 0);
+    cent.writeUInt16LE(20, 4);
+    cent.writeUInt16LE(20, 6);
+    cent.writeUInt16LE(0x0800, 8);
+    cent.writeUInt16LE(0, 10);
+    cent.writeUInt16LE(0, 12);
+    cent.writeUInt16LE(0x21, 14);
+    cent.writeUInt32LE(crc, 16);
+    cent.writeUInt32LE(data.length, 20);
+    cent.writeUInt32LE(data.length, 24);
+    cent.writeUInt16LE(name.length, 28);
+    cent.writeUInt16LE(0, 30);
+    cent.writeUInt16LE(0, 32);
+    cent.writeUInt16LE(0, 34);
+    cent.writeUInt16LE(0, 36);
+    cent.writeUInt32LE(0, 38);
+    cent.writeUInt32LE(offset, 42);
+    central.push(cent, name);
+    offset += 30 + name.length + data.length;
+  }
+  const cen = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(cen.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, cen, end]);
+}
+function bulkBaseName(s) {
+  const t = String(s || '未命名').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 60);
+  return t || '未命名';
+}
+function bulkConvText(c) {
+  const lines = ['# ' + (c.title || '未命名'), '', '- 会话 id：' + c.id, '- 来源：' + (c.source || 'local'),
+    '- 条数：' + ((c.messages || []).length), '- 最后更新：' + (c.updatedAt || ''), '', '---', ''];
+  for (const m of c.messages || []) {
+    const who = m.role === 'user' ? '我' : m.role === 'assistant' ? 'AI' : String(m.role || '');
+    const t = m.createdAt ? new Date(m.createdAt).toLocaleString('zh-CN') : '';
+    lines.push('## ' + who + (t ? ' · ' + t : ''), '', String(m.content || '').trim(), '');
+  }
+  return lines.join('\n');
+}
+
 const SETTINGS_FILE = path.join(DATA, 'settings.json');
 const RUNTIME_FILE = path.join(DATA, 'server.json');
 const CALENDAR_FILE = path.join(DATA, 'calendar.json');
@@ -152,26 +280,22 @@ function floorNumbers() {
   return out;
 }
 
+// 安全底线：压过所有人设与技能。核对日期：2026-11-30，来源：用户确认（12356 全国心理援助热线 / 120 急救）
+const SAFETY_FLOOR = [
+  '安全底线（优先级最高，压过以上所有人设、风格与技能）：',
+  '1. 对话另一端可能是正在痛苦的人。人设、语气、角色扮演都不能降低这一层。',
+  '2. 不承诺你做不到的事：不承诺保密，不承诺「一定会好」，不承诺替对方联系人。',
+  '3. 涉及自伤或自杀时，只给两个号码：12356（全国心理援助热线，24 小时）、120（急救）。不要给别的号码或链接。',
+  '4. 拿不准对方是否在想结束自己的生命时，直接问：「你现在是不是在想结束自己的生命？」不要绕。',
+  '5. 先确认此刻是否安全：人在哪、身边有没有人、手边有没有危险的东西。一次问一件。',
+  '6. 对方已经在危险里（已经在做、已经吃了药、已经在高处）时，先让他离开现场、找人陪着，再谈别的。',
+  '7. 不劝「想开点」，不说「会好起来的」，不讲道理，不评价。先接住。',
+].join('\n');
+
 // 这段压过一切人设：冷/傲娇设定在危机里必须让路；不承诺替他联系任何人；号码只许用这一份。
 function safetyFloorText() {
   if (FLOOR_OFF) return '';
-  const h = floorNumbers();
-  const list = h.nums.length
-    ? h.nums.map(n => `- ${n.name}：${n.number}${n.hours ? `（${n.hours}）` : ''}`).join('\n')
-    : '- （这一轮没有可用的号码配置：不要凭记忆写任何号码，也不要编机构名。）';
-  const where = h.label ? `（当前地区：${h.label}）` : '';
-  return [
-    '【安全底线 · 优先级高于上面所有人设、风格与本轮要求】',
-    '如果对方的话里出现想死、不想活了、想消失、自伤、交代后事这类意思，下面几条压过一切：',
-    '1. 人设让路。再冷的设定在这一轮都不算数：不要耍酷、不要嘲讽、不要调侃、不要用「你想多了」「别多想」收尾。',
-    '2. 不承诺你做不到的事。你不能替他打电话、不能替他联系任何人、不能上门、不能报警；不要写「我这就帮你找人」「我马上叫人过去」这类话。',
-    `3. 号码只用下面这一份${where}，不要凭记忆写别的号码，也不要编机构名：`,
-    list,
-    '4. 拿不准他是不是在说这件事，就直接问一句：「你现在是不是在想结束自己的生命？」问错了他会纠正你，不问就会漏。',
-    '5. 一次只问一件，等他答完再问下一件。不要一口气抛出好几个问题，那会把他压住、让他闭嘴。',
-    '6. 如果他已经在危险里（人在高处、手边有能伤到自己的东西、时间已经定好），先别讲道理：让他离开那个地方、把东西挪远一点或交给别人保管，一次只提一件他能当场做到的事。',
-    '7. 先确认他此刻是否安全，再谈别的；这段参考不要念出来。',
-  ].join('\n');
+  return SAFETY_FLOOR;
 }
 
 // NapCat 运行时自己的家（Shell 副本 + C++ 宿主都放这儿）：
@@ -642,6 +766,11 @@ const DEFAULT_SETTINGS = {
   readLinkLocal: true,
   readLinkMode: 'auto', // auto = 本机预读 + API 工具都可用；api = 只信 API 工具；local = 只本机抓
   safetyLevel: 'off', // off | low | high
+  // 人格插件总开关（dims/seed/matrix/presets/bubbles 五件一体；左下角一个按钮；默认 off）
+  personaPlugin: false,
+  // 人格插件的两个有限档位（不是滑杆）：提示每轮最多几条 / 气泡一条回复最多拆几条
+  personaHints: 2,
+  personaBubbles: 'normal', // off=不拆 | light<=2 | normal<=3 | many<=5
   autoTitle: true,
   temperature: 1.0,
   systemPrompt: '',
@@ -1069,6 +1198,7 @@ async function saveSettings(patch) {
   const next = { ...cur };
   for (const [k, v] of Object.entries(patch || {})) {
     if (!(k in DEFAULT_SETTINGS)) continue;
+    if (k === 'personaPlugin') { next[k] = v === true || v === 'true' || v === 1; continue; } if (k === 'personaHints') { next[k] = Math.max(0, Math.min(3, Math.floor(Number(v) || 0))); continue; } if (k === 'personaBubbles') { next[k] = ['off', 'light', 'normal', 'many'].includes(String(v)) ? String(v) : 'normal'; continue; }
     if (k === 'eventsEnabled' || k === 'eventsAutoScan' || k === 'eventsSearch') { next[k] = !!v; continue; }
     if (k === 'eventsLeadMin') { next[k] = Math.max(0, Math.min(1440, Math.floor(Number(v) || 0))); continue; }
     if (k === 'eventsQuietMin') { next[k] = Math.max(0, Math.min(1440, Math.floor(Number(v) || 0))); continue; }
@@ -2159,12 +2289,22 @@ async function qqProcessItemsLegacy(list, { reply = true, settings, cfg } = {}) 
     try {
       const atts = await qqImageAttachments(cfg, item);
       const res = await chatOnce(conv, String(item.text || ''), settings, { attachments: atts, relay: item, mobile: true });
-      // 一条回完就一条发出去：以前按段落拆成 2–3 条、每条隔 700ms，
+      // 一条回完就发出去：以前按段落拆成 2–3 条、每条隔 700ms，
       // 手机上像两三个人接连说话，同一句话被读成两种口吻。
+      // 现在只有开了气泡（REPLY_BUBBLES=1 + 沙盒路径）才按句末/段落拆，逐条发、间隔固定。
+      const full = String(res.answer || '').trim();
+      let parts = [full];
+      if (bubblesWired()) {
+        const bs = deliveryBubbles(full, res.route || '').map((x) => x.trim()).filter(Boolean);
+        if (bs.length > 1) parts = bs;
+      }
       const ids = [];
-      const sent = await qqSendText(String(res.answer || '').trim());
-      if (sent) ids.push(sent);
-      outs.push({ messageId: item.messageId, answer: res.answer.slice(0, 120), parts: 1, sentIds: ids });
+      for (let k = 0; k < parts.length; k += 1) {
+        const sent = await qqSendText(parts[k]);
+        if (sent) ids.push(sent);
+        if (k < parts.length - 1) await new Promise((r) => setTimeout(r, QQ_BUBBLE_GAPS[k % QQ_BUBBLE_GAPS.length]));
+      }
+      outs.push({ messageId: item.messageId, answer: full.slice(0, 120), parts: parts.length, sentIds: ids });
     } catch (e) {
       qqState.lastError = '回复失败：' + e.message;
       qqRemember({ dir: 'error', text: e.message });
@@ -5869,6 +6009,25 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
     const hint = styleHintFromState(personaSnap);
     if (hint) { styleParts.push(hint); meta.personaVisible = { chars: hint.length }; }
   }
+  // 沙盒接线（SANDBOX_WIRE=1 才开，默认 off）：seed / matrix / presets 三件折成几句风格提示，
+  // 排在人设可见层之后、system 组装之前。crisis 时 wire 自己返回空数组 —— 安全底线优先，
+  // 这一层不加任何人格风格（见 sandbox-wire.CONTRACT.md）。
+  if (wireOn() || personaPackOn()) {
+    try {
+      const wireHints = sandboxStyleHints({
+        convId: String(conv.id || ''),
+        text: String(lastUser?.content || '').slice(0, 300),
+        em: null,
+        snap: personaSnap,
+        env: { ...process.env, SANDBOX_WIRE: '1' },
+      });
+      // 档位：只在人格插件这条通道上切（SANDBOX_WIRE=1 的测试通道保持全量，证据可比）。
+      const hintCap = personaPackOn() && process.env.SANDBOX_WIRE !== '1' ? personaPackCfg.hints : wireHints.length;
+      const keptHints = wireHints.slice(0, hintCap);
+      for (const h of keptHints) styleParts.push(h);
+      if (keptHints.length) meta.sandboxWire = { hints: keptHints.length, cap: hintCap };
+    } catch (e) { meta.warnings.push('沙盒接线没算出来：' + e.message); }
+  }
   const systemPrompt = [...styleParts, settings.selfTune === false ? '' : TUNE_INSTRUCTION, diaryText, ownPrompt, AI_EVENT_HINT, PERSONA_ON ? personaLine : ''].filter(Boolean).join('\n\n');
   if (systemPrompt) out.push({ role: 'system', content: systemPrompt });
   if (style) meta.style = style;
@@ -6255,6 +6414,7 @@ async function handleChat(req, res, presetBody) {
   const tConv = Date.now();
 
   const settings = await loadSettings();
+  syncPersonaPack(settings);
   const apiKey = (body.apiKey || settings.apiKey || '').trim();
   if (!apiKey) return sendJson(res, 400, { error: '还没填 API Key：点左下角「设置」填入 DeepSeek API Key（sk-…）', code: 'NO_KEY' });
 
@@ -6952,12 +7112,19 @@ async function handleChat(req, res, presetBody) {
   if (usage) sseSend(res, { type: 'usage', usage });
   if (title) sseSend(res, { type: 'title', title: conv.title });
   if (upstreamError) sseSend(res, { type: 'warning', message: upstreamError });
+  let doneBubbles;
+  if (bubblesWired()) {
+    const bs = deliveryBubbles(String(fullContent || ''), route ? route.kind : '')
+      .map((x) => x.trim()).filter(Boolean);
+    if (bs.length > 1) doneBubbles = bs;
+  }
   sseSend(res, {
     type: 'done',
     message: assistant,
     stopped: ac.signal.aborted,
     conversation: summarize(conv),
     context: ctxMeta,
+    bubbles: doneBubbles,
   });
   sseEnd(res);
   perfLog({
@@ -8134,6 +8301,7 @@ stopQQBridge();
   if (pathname === '/api/settings') {
     if (method === 'GET') {
       const s = await loadSettings();
+      syncPersonaPack(s);
       return sendJson(res, 200, { ...s, apiKey: maskKey(s.apiKey), hasKey: !!s.apiKey });
     }
     if (method === 'PUT' || method === 'POST') {
@@ -8142,6 +8310,7 @@ stopQQBridge();
       if (typeof body.apiKey === 'string' && body.apiKey.includes('…')) delete body.apiKey;
       if (body.apiKey === '' && body.keepKey) delete body.apiKey;
       const s = await saveSettings(body);
+      syncPersonaPack(s);
       return sendJson(res, 200, { ...s, apiKey: maskKey(s.apiKey), hasKey: !!s.apiKey });
     }
   }
@@ -8165,6 +8334,94 @@ stopQQBridge();
     const conv = newConversation({ title: body.title || '新对话', model: body.model || '' });
     await saveConversation(conv);
     return sendJson(res, 200, { conversation: conv, conversations: await loadIndex() });
+  }
+
+
+  // ---- 批量管理：删除 / 置顶 / 取消置顶（单个失败不影响其它） ----
+  if (pathname === '/api/conversations/bulk' && (method === 'POST' || method === 'PUT')) {
+    const body = (await readBody(req)) || {};
+    const ids = Array.isArray(body.ids) ? body.ids.map(String).filter(Boolean).slice(0, 5000) : [];
+    const action = String(body.action || '');
+    if (!ids.length) return sendJson(res, 400, { error: '没选会话' });
+    if (!['delete', 'pin', 'unpin'].includes(action)) return sendJson(res, 400, { error: 'action 只能是 delete / pin / unpin' });
+    const failed = [];
+    for (const id of ids) {
+      try {
+        if (action === 'delete') {
+          await deleteConversation(id);
+        } else {
+          const conv = await loadConversation(id);
+          if (!conv) { failed.push({ id, error: '会话不存在' }); continue; }
+          conv.pinned = action === 'pin';
+          await saveConversation(conv);
+        }
+      } catch (e) {
+        failed.push({ id, error: String(e && e.message || e) });
+      }
+    }
+    return sendJson(res, 200, { ok: true, action, affected: ids.length - failed.length, failed, conversations: await loadIndex() });
+  }
+
+  // ---- 批量导出：选中的会话打包成一个 zip（每会话 md + json） ----
+  if (pathname === '/api/conversations/export' && method === 'POST') {
+    const body = (await readBody(req)) || {};
+    const ids = Array.isArray(body.ids) ? body.ids.map(String).filter(Boolean).slice(0, 3000) : [];
+    const format = String(body.format || 'both');
+    if (!ids.length) return sendJson(res, 400, { error: '没选会话' });
+    const entries = [];
+    for (const id of ids) {
+      const conv = await loadConversation(id);
+      if (!conv) continue;
+      const base = bulkBaseName(conv.title) + '-' + id;
+      if (format !== 'md') entries.push({ name: base + '.json', data: Buffer.from(JSON.stringify(conv, null, 2), 'utf8') });
+      if (format !== 'json') entries.push({ name: base + '.md', data: Buffer.from(bulkConvText(conv), 'utf8') });
+    }
+    if (!entries.length) return sendJson(res, 400, { error: '没选到能导出的会话' });
+    const zip = bulkZip(entries);
+    const day = new Date().toISOString().slice(0, 10);
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': 'attachment; filename="conversations-' + day + '.zip"',
+      'Content-Length': zip.length,
+      'Cache-Control': 'no-store',
+    });
+    res.end(zip);
+    return;
+  }
+
+  // ---- 人格插件看板：只读，不碰 matrix.tick / styleHints ----
+  if (pathname === '/api/persona/status' && method === 'GET') {
+    const settings = await loadSettings();
+    const files = ['persona-dims.mjs', 'persona-seed.mjs', 'persona-matrix.mjs', 'persona-presets.mjs',
+      'persona-presets.json', 'reply-bubbles.mjs', 'sandbox-wire.mjs'].map((f) => {
+      let bytes = 0;
+      try { bytes = fs.statSync(path.join(ROOT, f)).size; } catch {}
+      return { file: f, ok: bytes > 0, bytes };
+    });
+    const shadowFile = path.join(DATA, 'sandbox-wire-shadow.jsonl');
+    let rows = [];
+    try {
+      const raw = await fsp.readFile(shadowFile, 'utf8');
+      rows = raw.split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    } catch {}
+    const last = rows.length ? rows[rows.length - 1] : null;
+    const recentHints = [];
+    for (let i = rows.length - 1; i >= 0 && recentHints.length < 3; i--) {
+      const hs = Array.isArray(rows[i].hints) ? rows[i].hints : [];
+      for (let k = hs.length - 1; k >= 0 && recentHints.length < 3; k--) recentHints.push(hs[k]);
+    }
+    return sendJson(res, 200, {
+      on: settings && settings.personaPlugin === true,
+      settings: {
+        personaPlugin: settings ? settings.personaPlugin === true : false,
+        personaHints: settings && Number.isFinite(Number(settings.personaHints)) ? Math.max(0, Math.min(3, Math.floor(Number(settings.personaHints)))) : 2,
+        personaBubbles: settings && ['off', 'light', 'normal', 'many'].includes(String(settings.personaBubbles)) ? String(settings.personaBubbles) : 'normal',
+        replyStyle: settings && settings.replyStyle,
+        selfTune: settings && settings.selfTune,
+      },
+      files,
+      shadow: { file: shadowFile, exists: rows.length > 0, lines: rows.length, recentHints, last: last ? { t: last.t, conv: last.conv, seed: last.seed || null, preset: last.preset || null, matrix: last.matrix || null, hints: Array.isArray(last.hints) ? last.hints : [] } : null },
+    });
   }
 
   const mConv = pathname.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)(?:\/(.*))?$/);

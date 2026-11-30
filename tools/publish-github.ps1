@@ -1,4 +1,4 @@
-# 发布到 GitHub（v1.0.1）
+# 发布到 GitHub（v1.10.0）
 # 前置：先在你自己的终端登录一次——
 #   & 'C:\Program Files\GitHub CLI\gh.exe' auth login
 #   选 GitHub.com → HTTPS → Login with a web browser，粘一次性代码即可。
@@ -8,7 +8,7 @@
 param(
   [string]$Owner = 'qingchengmiao',
   [string]$Repo = 'deepseek-local',
-  [string]$Tag = 'v1.0.1',
+  [string]$Tag = 'v1.10.0',
   [switch]$Private
 )
 
@@ -24,7 +24,7 @@ if ($LASTEXITCODE -ne 0) {
   throw "gh 还没登录。先运行：`"$gh`" auth login（GitHub.com → HTTPS → 浏览器登录）"
 }
 
-$rel = Join-Path $root 'dist\release-1.0.1'
+$rel = Join-Path $root 'dist\release-1.10.0'
 if (-not (Test-Path $rel)) { throw "找不到发布目录：$rel" }
 
 # 1) 仓库（存在就跳过）
@@ -45,18 +45,16 @@ $remote = "https://github.com/$Owner/$Repo.git"
 if ($LASTEXITCODE -ne 0) { throw "推送失败（检查 gh auth login 是否包含 repo 权限）" }
 
 # 3) 发 Release 并传附件
-# 注意：两个 PDF 的源文件名是中文，GitHub 的 uploads API 对 CJK 文件名会回 404，
-# 所以先复制到临时目录改成 ASCII 名再上传（SHA256SUMS.txt 里也用 ASCII 名）。
+# 注意：先复制到临时目录，用 ASCII 名上传（SHA256SUMS.txt 里也用 ASCII 名）。
+# v1.10.0 起不再附两个功能文档 PDF（那两份还停在 1.0.2，跟着旧版一起缺了）。
 $stage = Join-Path $env:TEMP 'dsrel_ascii'
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $stage | Out-Null
 
 $map = @(
-  @('DeepSeekLocal-Setup-1.0.1.exe',   'DeepSeekLocal-Setup-1.0.1.exe'),
-  @('DeepSeek-Local-1.0.1-source.zip', 'DeepSeek-Local-1.0.1-source.zip'),
-  @('DeepSeek-Local-1.0.1.bundle',     'DeepSeek-Local-1.0.1.bundle'),
-  @('DeepSeek-Local-功能介绍.pdf',      'DeepSeek-Local-Features.pdf'),
-  @('DeepSeek-Local-功能演示.pdf',      'DeepSeek-Local-Feature-Demo.pdf'),
+  @('DeepSeekLocal-Setup-1.10.0.exe',   'DeepSeekLocal-Setup-1.10.0.exe'),
+  @('DeepSeek-Local-1.10.0-source.zip', 'DeepSeek-Local-1.10.0-source.zip'),
+  @('DeepSeek-Local-1.10.0.bundle',     'DeepSeek-Local-1.10.0.bundle'),
   @('SHA256SUMS.txt',                  'SHA256SUMS.txt')
 )
 $assets = @()

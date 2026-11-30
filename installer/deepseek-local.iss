@@ -1,9 +1,9 @@
 ; DeepSeek Local —— 安装包脚本（Inno Setup 6）
 ; 用法：ISCC.exe installer\deepseek-local.iss
-; 产物：dist\installer\DeepSeekLocal-Setup-1.0.3.exe
+; 产物：dist\installer\DeepSeekLocal-Setup-1.10.0.exe
 
 #define MyAppName "DeepSeek Local"
-#define MyAppVersion "1.0.3"
+#define MyAppVersion "1.10.0"
 #define MyAppPublisher "local"
 #define MyLauncher "DeepSeekLauncher.exe"
 
@@ -46,7 +46,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 
 [Files]
 ; 应用本体（跳过 data 目录：那是开发工作区的数据 junction，用户数据在 %LOCALAPPDATA%\DeepSeekLocal\data）
-Source: "..\dist\DeepSeek-win32-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "data,data\*"
+Source: "..\dist\DeepSeek-win32-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "data,data\*,_tools,_tools\*,_tmp_e2e,_tmp_e2e\*,napcat\login,napcat\login\*,napcat\state,napcat\state\*,napcat\data,napcat\data\*,napcat\out,napcat\out\*,*.bak,*.bak-*,*.test.out.json,persona,persona\*"
 ; 说明文件（如有）
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 

@@ -45,3 +45,11 @@ napcat/out/
 napcat/*.obj
 napcat/*.pdb
 
+
+# 本地运行时 / 临时产物（1.10.0 起）
+data-sandbox/
+_tmp_e2e/
+_tools/
+persona/
+*.test.out.json
+tools/*.bak-*
