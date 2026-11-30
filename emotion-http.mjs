@@ -80,25 +80,80 @@ const HOLD_BLOCK = [
   '对方前几轮说过的话里，出现过不想再往下过的念头。这一轮他换了话题，不代表那件事过去了。',
   '不要追问细节，不要提这段参考；照常接话，但不主动把话题往更重的地方推。',
 ].join('\n');
-const riskHolds = new Map(); // convId -> 还剩几轮
+// 落盘：内存 Map 一重启就清零 —— 一个正在危机里的人，服务器重启后下一句会被当正常人接。
+// 存 convId -> {left, at}（at 是最后一次有动静的时间，用来判过期）；启动时恢复，过期作废。
+// 位置固定放在 corpus-2026\emotion\_state\，8789 独占写，8787 只读响应、不许读这个文件。
+const HOLD_STATE_FILE = process.env.EMOTION_HOLD_STATE || path.join(ROOT, '_state', 'risk_holds.json');
+const HOLD_TTL_MS = Number(process.env.RISK_HOLD_TTL_MIN || 30) * 60 * 1000;
+const HOLD_STATE_VERSION = 1;
+const riskHolds = new Map(); // convId -> {left, at}
+
+function holdSave() {
+  try {
+    const now = Date.now();
+    const holds = {};
+    for (const [id, v] of riskHolds) {
+      if (!v || !(Number(v.left) > 0)) continue;
+      if (now - Number(v.at || 0) > HOLD_TTL_MS) continue; // 过期的不落盘
+      holds[id] = { left: Number(v.left), at: Number(v.at) };
+    }
+    fs.mkdirSync(path.dirname(HOLD_STATE_FILE), { recursive: true });
+    // 先写临时文件再改名：半截文件被读到会让整个状态表退化成空
+    const tmp = `${HOLD_STATE_FILE}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({ version: HOLD_STATE_VERSION, saved_at: new Date(now).toISOString(), ttl_ms: HOLD_TTL_MS, turns: HOLD_TURNS, holds })}\n`, 'utf8');
+    fs.renameSync(tmp, HOLD_STATE_FILE);
+  } catch (e) {
+    logLine({ ev: 'hold-save-error', msg: String(e.message || e) });
+  }
+}
+
+function holdLoad() {
+  try {
+    if (!fs.existsSync(HOLD_STATE_FILE)) return 0;
+    const raw = JSON.parse(fs.readFileSync(HOLD_STATE_FILE, 'utf8'));
+    if (Number(raw.version) !== HOLD_STATE_VERSION) {
+      logLine({ ev: 'hold-load-skip', reason: 'version', got: raw.version });
+      return 0;
+    }
+    const now = Date.now();
+    let kept = 0;
+    let expired = 0;
+    for (const [id, v] of Object.entries(raw.holds || {})) {
+      const left = Number(v && v.left);
+      const at = Number(v && v.at);
+      if (!(left > 0) || !(at > 0) || now - at > HOLD_TTL_MS) { expired++; continue; }
+      riskHolds.set(String(id).slice(0, 120), { left: Math.min(left, HOLD_TURNS), at });
+      kept++;
+    }
+    logLine({ ev: 'hold-load', kept, expired, ttl_ms: HOLD_TTL_MS });
+    return kept;
+  } catch (e) {
+    // 读坏了不能让服务起不来：当空表处理，并留一条日志
+    logLine({ ev: 'hold-load-error', msg: String(e.message || e) });
+    return 0;
+  }
+}
 
 function holdBump(convId) {
   if (!convId) return;
   riskHolds.delete(convId);
-  riskHolds.set(convId, HOLD_TURNS);
+  riskHolds.set(convId, { left: HOLD_TURNS, at: Date.now() });
   // 超容量时丢最旧的一条；整体 clear() 会把所有会话的状态一起丢掉
   while (riskHolds.size > HOLD_MAX_CONVS) riskHolds.delete(riskHolds.keys().next().value);
+  holdSave();
 }
 
 function holdTick(convId) {
   if (!convId) return 0;
-  const left = (riskHolds.get(convId) || 0) - 1;
-  if (left > 0) { riskHolds.set(convId, left); return left; }
+  const cur = riskHolds.get(convId);
+  const left = ((cur && cur.left) || 0) - 1;
+  if (left > 0) { riskHolds.set(convId, { left, at: Date.now() }); holdSave(); return left; }
   riskHolds.delete(convId);
+  holdSave();
   return 0;
 }
 
-function holdLeft(convId) { return convId ? (riskHolds.get(convId) || 0) : 0; }
+function holdLeft(convId) { const v = convId ? riskHolds.get(convId) : null; return (v && v.left) || 0; }
 
 const cardText = (c) => [c.situation, c.target_behavior].filter(Boolean).join(' ');
 
@@ -125,6 +180,7 @@ let bootError = '';
 
 async function boot() {
   loadHotlines();
+  const holdRestored = holdLoad();
   const raw = fs.readFileSync(CARDS_FILE, 'utf8');
   cards = raw.split('\n').map((s) => s.trim()).filter(Boolean).map((s) => JSON.parse(s));
   encoder = await openEncoder();
@@ -132,7 +188,7 @@ async function boot() {
   // 必须顺序 encode（并发 embed 会死锁）
   for (const c of cards) cardVecs.push(await encoder.encodeOne(cardText(c), 'card'));
   ready = true;
-  logLine({ ev: 'boot', cards: cards.length, cards_file: path.basename(CARDS_FILE), dim: encoder.manifest?.encoder?.dim ?? null });
+  logLine({ ev: 'boot', cards: cards.length, cards_file: path.basename(CARDS_FILE), dim: encoder.manifest?.encoder?.dim ?? null, hold_restored: holdRestored });
 }
 
 function dot(a, b) {
@@ -251,7 +307,7 @@ const server = http.createServer((req, res) => {
         numbers: hotlineNumbers(),
         footer_passive: FOOTER_PASSIVE,
       },
-      risk_hold: { turns: HOLD_TURNS, active: riskHolds.size },
+      risk_hold: { turns: HOLD_TURNS, active: riskHolds.size, ttl_min: Math.round(HOLD_TTL_MS / 60000), state_file: path.basename(HOLD_STATE_FILE) },
     });
   }
 
