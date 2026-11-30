@@ -2,7 +2,8 @@
 //
 // 干四件事：
 //   1) 单实例：重复双击只把已有窗口叫到前面，不起第二套。
-//   2) 拉起应用：先探 8787 的健康接口，没在跑就启 DeepSeek.exe（数据目录指到
+//   2) 拉起应用：先 GET /api/state 认身份（端口通不算数，邻居 8789 情绪服务就是这么
+//      被误认的），没在跑就启 DeepSeek.exe（数据目录指到
 //      %LOCALAPPDATA%\DeepSeekLocal\data，装到只读目录也能跑）。
 //   3) 托盘常驻：打开应用 / 在浏览器打开 / 内存优化 / 退出。
 //   4) 内存优化：定时把应用进程树的 working set 收回去（EmptyWorkingSet 等价），
@@ -34,6 +35,11 @@ static const UINT kTrayMsg = WM_APP + 1;
 static const UINT_PTR kTrimTimer = 1;
 static const int kDefaultPort = 8787;
 static const int kTrimMinutes = 10;
+// 邻居服务（不是应用自己）：情绪服务 8789 落在「8787 往后扫 18 个」这段窗里，
+// 以前会被当成应用端口。端口扫描一律跳过它。
+static const int kEmotionPort = 8789;
+
+static bool IsNeighborPort(int port) { return port == kEmotionPort; }
 
 static HWND g_hwnd = nullptr;
 static NOTIFYICONDATAW g_nid = {};
@@ -119,8 +125,14 @@ static void EnsureDir(const std::wstring& p) {
   }
 }
 
-// 端口上有没有人听：连得上就算在跑（比 HTTP 简单，够用）
-static bool PortOpen(int port, int timeoutMs = 400) {
+// 这个端口上跑的是不是「我们自己」：必须 GET /api/state 拿到应用自己的 JSON。
+//
+// 以前这里只连 TCP（PortOpen），所以 8789 那个情绪服务一在，启动器就把它当成
+// 「应用已经在跑」：FindAppPort 返回 8789 → 只把窗口叫到前台、压根不起 app；
+// 或者 StartApp 等就绪时扫到 8789 → boot.log 写「服务就绪 port=8789」，
+// 而真正的 8787 一直没起来。2026-11-30 就是这么坏的（全场只有 8789 在听）。
+// 判据照 electron\main.cjs:95 的 ping()：HTTP 200 + 返回体里有 conversations。
+static bool AppStateProbe(int port, int timeoutMs = 400) {
   SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return false;
   sockaddr_in addr = {};
@@ -138,9 +150,29 @@ static bool PortOpen(int port, int timeoutMs = 400) {
   FD_SET(s, &ef);
   timeval tv = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
   int rc = select(0, nullptr, &wf, &ef, &tv);
-  bool ok = rc > 0 && FD_ISSET(s, &wf);
+  bool connected = rc > 0 && FD_ISSET(s, &wf);
+  if (!connected) {
+    closesocket(s);
+    return false;
+  }
+
+  const char req[] = "GET /api/state HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  if (send(s, req, (int)(sizeof(req) - 1), 0) <= 0) {
+    closesocket(s);
+    return false;
+  }
+
+  timeval rtv = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rtv, sizeof(rtv));
+  char buf[2048] = {};
+  int n = recv(s, buf, (int)(sizeof(buf) - 1), 0);
   closesocket(s);
-  return ok;
+  if (n <= 0) return false;
+
+  std::string resp(buf, (size_t)n);
+  if (resp.find(" 200 ") == std::string::npos) return false;
+  // 应用自己的字段：别的服务就算回 200，也不会有 conversations
+  return resp.find("\"conversations\"") != std::string::npos;
 }
 
 // 枚举某个进程的所有后代（含自己）：内存优化要把整棵树都收
@@ -252,6 +284,10 @@ static bool StartApp() {
         std::wstring item(p);
         p += item.size() + 1;
         if (item.rfind(L"DSAPP_DATA=", 0) == 0) continue;
+        // 2026-11-30 实测：启动器若从带 ELECTRON_RUN_AS_NODE=1 的父进程继承环境，
+        // 拉起的 DeepSeek.exe 会被当成 node 跑，5 秒内退出 code=9、app-start.log 连 boot 都不写。
+        // 这不是应用的问题，是环境漏进去了，所以这里剔掉。
+        if (item.rfind(L"ELECTRON_RUN_AS_NODE=", 0) == 0) continue;
         envBlock += item;
         envBlock.push_back(L'\0');
       }
@@ -322,11 +358,14 @@ static bool StartApp() {
   g_child = pi;
   g_ownedChild = true;
 
-  // 等服务器起来（最多 40 秒）；应用可能落在 8787 之后的端口上，所以扫一段
+  // 等服务器起来（最多 40 秒）；应用可能落在 8787 之后的端口上，所以扫一段。
+  // 判据必须是 /api/state，光连 TCP 会把邻居 8789（情绪服务）当成自己起来了。
   for (int i = 0; i < 80; ++i) {
     int p = 0;
     for (int t = 0; t < 18 && !p; ++t) {
-      if (PortOpen(kDefaultPort + t, 120)) p = kDefaultPort + t;
+      int cand = kDefaultPort + t;
+      if (IsNeighborPort(cand)) continue;
+      if (AppStateProbe(cand, 300)) p = cand;
     }
     if (p) {
       g_port = p;
@@ -347,11 +386,13 @@ static bool StartApp() {
   return true;
 }
 
-// 应用自己会挑端口（8787 被占就往后挪），所以这里也扫一段
+// 应用自己会挑端口（8787 被占就往后挪），所以这里也扫一段。
+// 判据同 StartApp：认出 /api/state 才算，端口通不算；邻居 8789 直接跳过。
 static int FindAppPort(int tries = 18) {
   for (int i = 0; i < tries; ++i) {
     int p = kDefaultPort + i;
-    if (PortOpen(p, 120)) return p;
+    if (IsNeighborPort(p)) continue;
+    if (AppStateProbe(p, 300)) return p;
   }
   return 0;
 }
