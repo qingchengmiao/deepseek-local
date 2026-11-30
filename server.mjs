@@ -92,7 +92,19 @@ const CALENDAR_FILE = path.join(DATA, 'calendar.json');
 // ---- 安全底线（v3.3 S2 / A 系列）：危机时人设让路，号码只从 hotlines.json 读
 // 独立开关：SAFETY_FLOOR_OFF=1 只关这一层，不影响 EMOTION_OFF 的情绪层。
 const FLOOR_OFF = process.env.SAFETY_FLOOR_OFF === '1';
-const HOTLINES_FILE = process.env.HOTLINES_FILE || path.join(ROOT, '..', 'corpus-2026', 'emotion', 'hotlines.json');
+// 号码文件按顺序找第一个存在的。原来只有一条 `ROOT/../corpus-2026/...`：
+// 开发形态下 ROOT 是仓库里的 deepseek-app，正好指到仓库那份；打包形态下 ROOT 是
+// …\DeepSeek-win32-x64\resources\app，指到 …\resources\corpus-2026\…，那里原本什么都没有——
+// 2026-11-30 实测 8787 的底线一直是 481 字、一个号码都没带，而没人看得出来。
+const HOTLINES_FILE = (() => {
+  const cands = [
+    process.env.HOTLINES_FILE ? path.resolve(process.env.HOTLINES_FILE) : '',
+    path.join(ROOT, '..', 'corpus-2026', 'emotion', 'hotlines.json'),
+    path.join(DATA, 'hotlines.json'),
+  ].filter(Boolean);
+  const hit = cands.find(p => { try { return fs.existsSync(p); } catch { return false; } });
+  return hit || cands[0];
+})();
 const HOTLINE_REGION = String(process.env.HOTLINE_REGION || '').trim();
 let floorCache = null;                 // 读一次就够：号码不随轮次变，变了下一次重启生效
 const footerByConv = new Map();        // conv.id → 本轮要补的尾注（流式结束后取走，不往 SSE 里塞全文）
@@ -116,8 +128,10 @@ function floorNumbers() {
     };
   } catch (e) {
     out.error = e.message;
-    log(`热线配置没读出来（不影响对话，底线里会不带号码）：${e.message}`);
+    log(`热线配置没读出来（不影响对话，底线里会不带号码）：${e.message}｜文件=${HOTLINES_FILE}`);
   }
+  // 读到了也报一行：号码条数 + 实际用的文件。两份文件哪天漂了，日志里能直接看出来。
+  if (!out.error) log(`安全底线热线：${out.nums.length} 条（${out.label || out.region || '默认'}）｜文件=${HOTLINES_FILE}`);
   floorCache = out;
   return out;
 }
@@ -8674,6 +8688,9 @@ async function main() {
   await writeJsonFile(RUNTIME_FILE, { url, port: actualPort, pid: process.pid, startedAt: now(), node: process.version });
   log(`DeepSeek API 客户端已启动：${url}`);
   log(`数据目录：${DATA}`);
+  // 启动就把热线读一次并报出来：路径错了、条数是 0，这里当场看得见，
+  // 而不是等到真出危机时底线里没号码（2026-11-30 之前就是这样一直没人发现）。
+  floorNumbers();
   evLog('app', 'info', '客户端起来了', { url, port: actualPort, pid: process.pid, node: process.version }).catch(() => {});
 
   if (DESKTOP) {
