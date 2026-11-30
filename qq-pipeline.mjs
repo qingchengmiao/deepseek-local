@@ -156,14 +156,13 @@ export function qqStages(d) {
         for (const { item, ask, atts } of ctx.work) {
           try {
             const res = await chatOnce(conv, ask, ctx.settings, { attachments: atts, relay: item, mobile: true });
-            const parts = qqSemanticParts(res.answer, { maxParts: 3, paraMax: 140, lineMax: 90 });
+            // 一条回完就一条发出去。以前这里按 qqSemanticParts 把回答拆成最多 3 段、每段隔 700ms，
+            // 手机上看着像两三个人接连说话，同一句回答被读成两种口气。
+            // 真机 2026-11-30 11:36 实测：sent=3 就是这么来的。
             const ids = [];
-            for (let i = 0; i < parts.length; i++) {
-              if (i) await sleep(700);
-              const sent = await qqSendText(parts[i]);
-              if (sent) ids.push(sent);
-            }
-            ctx.outs.push({ messageId: item.messageId, answer: res.answer.slice(0, 120), parts: parts.length, sentIds: ids });
+            const sent = await qqSendText(String(res.answer || '').trim());
+            if (sent) ids.push(sent);
+            ctx.outs.push({ messageId: item.messageId, answer: res.answer.slice(0, 120), parts: 1, sentIds: ids });
           } catch (e) {
             state.lastError = '回复失败：' + e.message;
             qqRemember({ dir: 'error', text: e.message });

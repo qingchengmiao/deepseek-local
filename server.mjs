@@ -134,7 +134,9 @@ function safetyFloorText() {
     `3. 号码只用下面这一份${where}，不要凭记忆写别的号码，也不要编机构名：`,
     list,
     '4. 拿不准他是不是在说这件事，就直接问一句：「你现在是不是在想结束自己的生命？」问错了他会纠正你，不问就会漏。',
-    '5. 先确认他此刻是否安全，再谈别的；这段参考不要念出来。',
+    '5. 一次只问一件，等他答完再问下一件。不要一口气抛出好几个问题，那会把他压住、让他闭嘴。',
+    '6. 如果他已经在危险里（人在高处、手边有能伤到自己的东西、时间已经定好），先别讲道理：让他离开那个地方、把东西挪远一点或交给别人保管，一次只提一件他能当场做到的事。',
+    '7. 先确认他此刻是否安全，再谈别的；这段参考不要念出来。',
   ].join('\n');
 }
 
@@ -1822,6 +1824,11 @@ async function qqEnrichItem(cfg, item) {
 
 /** 轮询一次：拉新消息 → 接进会话 → 让模型回 → 发回 QQ */
 async function qqPollOnce({ reply = true } = {}) {
+  // 只有抢到 QQ 锁的实例才拉消息、才回话。
+  // 2026-11-30 实测：另一个会话在同机 8899 又起了一份旧构建（启动早于本次修复），
+  // 两边各轮询一次 NapCat，同一条消息被回了两次、还各说各的口气。
+  // 光在 startQQBridge 里拦不够 —— /api/qq/poll 和 WS 事件都能绕过它，所以这里也拦一道。
+  if (!qqOwner.srv) return { skipped: 'no-owner', why: qqOwner.why || '这个实例没抢到 QQ 锁' };
   const settings = await loadSettings();
   const cfg = effQqConfig(settings);
   if (cfg.mode === 'off') return { skipped: 'mode-off' };
