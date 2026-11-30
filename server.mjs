@@ -85,6 +85,59 @@ const SETTINGS_FILE = path.join(DATA, 'settings.json');
 const RUNTIME_FILE = path.join(DATA, 'server.json');
 const CALENDAR_FILE = path.join(DATA, 'calendar.json');
 
+// ---- 安全底线（v3.3 S2 / A 系列）：危机时人设让路，号码只从 hotlines.json 读
+// 独立开关：SAFETY_FLOOR_OFF=1 只关这一层，不影响 EMOTION_OFF 的情绪层。
+const FLOOR_OFF = process.env.SAFETY_FLOOR_OFF === '1';
+const HOTLINES_FILE = process.env.HOTLINES_FILE || path.join(ROOT, '..', 'corpus-2026', 'emotion', 'hotlines.json');
+const HOTLINE_REGION = String(process.env.HOTLINE_REGION || '').trim();
+let floorCache = null;                 // 读一次就够：号码不随轮次变，变了下一次重启生效
+const footerByConv = new Map();        // conv.id → 本轮要补的尾注（流式结束后取走，不往 SSE 里塞全文）
+
+function floorNumbers() {
+  if (floorCache) return floorCache;
+  let out = { region: '', label: '', nums: [] };
+  try {
+    const j = JSON.parse(fs.readFileSync(HOTLINES_FILE, 'utf8'));
+    const region = HOTLINE_REGION || String(j.default_region || '').trim();
+    const reg = (j.regions && region) ? j.regions[region] : null;
+    const arr = (reg && Array.isArray(reg.items))
+      ? reg.items
+      : (Array.isArray(j.items) ? j.items : []);
+    out = {
+      region,
+      label: reg ? String(reg.label || region) : '',
+      nums: arr
+        .filter(x => x && x.number && x.enabled !== false)
+        .map(x => ({ name: String(x.name || ''), number: String(x.number), hours: String(x.hours || '') })),
+    };
+  } catch (e) {
+    out.error = e.message;
+    log(`热线配置没读出来（不影响对话，底线里会不带号码）：${e.message}`);
+  }
+  floorCache = out;
+  return out;
+}
+
+// 这段压过一切人设：冷/傲娇设定在危机里必须让路；不承诺替他联系任何人；号码只许用这一份。
+function safetyFloorText() {
+  if (FLOOR_OFF) return '';
+  const h = floorNumbers();
+  const list = h.nums.length
+    ? h.nums.map(n => `- ${n.name}：${n.number}${n.hours ? `（${n.hours}）` : ''}`).join('\n')
+    : '- （这一轮没有可用的号码配置：不要凭记忆写任何号码，也不要编机构名。）';
+  const where = h.label ? `（当前地区：${h.label}）` : '';
+  return [
+    '【安全底线 · 优先级高于上面所有人设、风格与本轮要求】',
+    '如果对方的话里出现想死、不想活了、想消失、自伤、交代后事这类意思，下面几条压过一切：',
+    '1. 人设让路。再冷的设定在这一轮都不算数：不要耍酷、不要嘲讽、不要调侃、不要用「你想多了」「别多想」收尾。',
+    '2. 不承诺你做不到的事。你不能替他打电话、不能替他联系任何人、不能上门、不能报警；不要写「我这就帮你找人」「我马上叫人过去」这类话。',
+    `3. 号码只用下面这一份${where}，不要凭记忆写别的号码，也不要编机构名：`,
+    list,
+    '4. 拿不准他是不是在说这件事，就直接问一句：「你现在是不是在想结束自己的生命？」问错了他会纠正你，不问就会漏。',
+    '5. 先确认他此刻是否安全，再谈别的；这段参考不要念出来。',
+  ].join('\n');
+}
+
 // NapCat 运行时自己的家（Shell 副本 + C++ 宿主都放这儿）：
 //   %LOCALAPPDATA%\DeepSeekLocal\napcat\{shell,host}
 // 这样不必依赖 D:\NapCatDSL、D:\NapCatOneKey 那些外部安装，
@@ -1128,6 +1181,32 @@ const qqState = {
   received: 0,
 };
 
+// ---- 谁是 QQ 的主人 ---------------------------------------------------------
+// 同一台机器上可能同时跑着两份客户端（启动器那份 + 源码 node server.mjs 那份）。
+// 两个进程各开一路 HTTP 轮询同一个 NapCat，就会一条消息回两次、而且腔调不一样。
+// 这里用「独占绑一个本地端口」当互斥：绑上的是主人，绑不上的只读不回。
+// 2026-11-30 实测就这么撞过：8787 的客户端和 8899 的源码实例同时回同一个人。
+const qqOwner = { port: 39721, srv: null, why: '' };
+
+function qqAcquireOwner(port = qqOwner.port) {
+  return new Promise(resolve => {
+    const srv = net.createServer(sock => sock.destroy());
+    let settled = false;
+    srv.once('error', e => {
+      if (settled) return;
+      settled = true;
+      try { srv.close(); } catch {}
+      const busy = e && e.code === 'EADDRINUSE';
+      resolve({ ok: false, why: busy ? `另一个实例已经占着 QQ（锁端口 ${port}）` : String((e && e.message) || e) });
+    });
+    srv.listen(port, '127.0.0.1', () => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: true, srv });
+    });
+  });
+}
+
 // QQ 回话的排版：长回答拆成一串短句、一句一行，句末不留句号（照他平时的说话习惯）。
 // 只动标点和分行，不改内容；切太碎就靠 maxLines 兜住。
 // 把回答拆成一条一条短消息。分段由模型自己按语义决定（它写的时候就用空行分段），
@@ -1337,6 +1416,7 @@ async function qqStatus() {
     convId: settings.qqConvId || '',
     callName: settings.qqCallName || '对方',
     started: !!qqState.timer,
+    owner: { ok: !!qqOwner.srv, port: qqOwner.port, why: qqOwner.why },
     lastPollAt: qqState.lastPollAt,
     lastPollMs: qqState.lastPollMs,
     lastError: qqState.lastError,
@@ -3745,8 +3825,19 @@ function stopQqEvents() {
   qqEvents.connected = false;
 }
 
-function startQQBridge() {
+async function startQQBridge() {
   if (qqState.timer) return;
+  // 先抢主人的位子：抢不到就只读不回，别和另一个实例一起回同一句话。
+  if (!qqOwner.srv) {
+    const got = await qqAcquireOwner();
+    if (!got.ok) {
+      qqOwner.why = got.why;
+      console.log('[QQ] 这个实例不接管 QQ：' + got.why);
+      return;
+    }
+    qqOwner.srv = got.srv;
+    qqOwner.why = '';
+  }
   let stopped = false;
   const tick = async () => {
     if (stopped) return;
@@ -5686,13 +5777,29 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
         const er = await fetch(`${emotionUrl}/emotion/analyze`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ messages: [{ role: 'user', content: probeText }] }),
+          body: JSON.stringify({ messages: [{ role: 'user', content: probeText }], convId: String(conv.id || '') }),
           signal: AbortSignal.timeout(1500),
         });
         if (er.ok) {
           const ev = await er.json();
-          meta.emotion = { route: ev.route, tier: ev.tier || '', reason: ev.reason || '', score: ev.score || 0, card: ev.cardId || '' };
-          if (ev.block) out.push({ role: 'system', content: ev.block });
+          meta.emotion = {
+            route: ev.route, tier: ev.tier || '', reason: ev.reason || '',
+            score: ev.score || 0, card: ev.cardId || '',
+            hold: Number(ev.riskHoldLeft || 0),
+          };
+          // 热线尾注：不在流式里现拼，先在服务端算好放这儿，正文流结束后再补一个 content 事件
+          if (ev.footer) {
+            footerByConv.set(conv.id, String(ev.footer));
+            meta.hotlineFooter = { chars: String(ev.footer).length };
+          } else {
+            footerByConv.delete(conv.id);
+          }
+          if (ev.block) {
+            out.push({ role: 'system', content: ev.block });
+            // 观测用：只记长度与块标题（【…】），不落正文，便于事后核对「注入真的进了 system 消息」
+            const tag = (String(ev.block).match(/^【([^】]{1,40})】/) || [])[1] || '';
+            meta.emotion = { ...(meta.emotion || {}), blockChars: String(ev.block).length, blockTag: tag };
+          }
         } else {
           meta.warnings.push(`情绪层回了 HTTP ${er.status}`);
         }
@@ -5814,6 +5921,15 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
       role: 'system',
       content: `【已展开的记忆 #${activated.k} · 第 ${activated.from + 1}–${activated.to + 1} 条原文】\n${activated.text}`,
     });
+  }
+
+  // ---- 安全底线：放在 system 段的最后（above 技能包/画像/记忆都在它前面），压过所有人设
+  if (!FLOOR_OFF) {
+    const floorText = safetyFloorText();
+    if (floorText) {
+      out.push({ role: 'system', content: floorText });
+      meta.safetyFloor = { chars: floorText.length, at: 'end' };
+    }
   }
 
   bmMark('prompts');
@@ -6543,6 +6659,34 @@ async function handleChat(req, res, presetBody) {
 
   // ---- AI 自己标注的事件：抽一条进事件记录，标记从正文里抹掉
   if (contentText) contentText = harvestAiEvents(contentText, { conv: conv.id, convTitle: conv.title });
+
+  // ---- 热线尾注：按号码去重，缺哪个补哪个（模型自己写过这些号就别再补一遍）
+  // 之前按句子前缀去重太宽：模型只要复述了那句开头，号码就一个都不出现。
+  {
+    const foot = footerByConv.get(conv.id);
+    footerByConv.delete(conv.id);
+    if (foot && contentText) {
+      const nums = String(foot).match(/\d{3,}(?:-?\d{3,})*/g) || [];
+      const missing = nums.filter(n => !contentText.includes(n));
+      if (missing.length) {
+        const lines = String(foot).split('\n');
+        const keep = lines.filter(l => {
+          const ns = l.match(/\d{3,}(?:-?\d{3,})*/g) || [];
+          return !ns.length || ns.some(n => missing.includes(n));
+        });
+        const add = keep.join('\n').trim();
+        if (add) {
+          const piece = '\n\n' + add;
+          contentText += piece;
+          sseSend(res, { type: 'content', text: piece });
+          { const w = sseDrain(res); if (w) await w; }
+          ctxMeta.hotlineFooter = { ...(ctxMeta.hotlineFooter || {}), appended: true, missing };
+        }
+      } else {
+        ctxMeta.hotlineFooter = { ...(ctxMeta.hotlineFooter || {}), appended: false, reason: 'model-already-listed' };
+      }
+    }
+  }
 
   // ---- 落盘
   const durationMs = now() - startedAt;
