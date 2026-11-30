@@ -1,9 +1,9 @@
 ; DeepSeek Local —— 安装包脚本（Inno Setup 6）
 ; 用法：ISCC.exe installer\deepseek-local.iss
-; 产物：dist\installer\DeepSeekLocal-Setup-1.10.0.exe
+; 产物：dist\installer\DeepSeekLocal-Setup-1.10.1.exe
 
 #define MyAppName "DeepSeek Local"
-#define MyAppVersion "1.10.0"
+#define MyAppVersion "1.10.1"
 #define MyAppPublisher "local"
 #define MyLauncher "DeepSeekLauncher.exe"
 

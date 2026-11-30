@@ -224,9 +224,8 @@ function convItemHTML(c) {
   return `<div class="conv-item${active ? ' active' : ''}" data-id="${c.id}" title="${esc(c.title)}">
     <div class="t">${c.pinned ? `<span class="pin">${ICON.pin}</span>` : ''}<span class="t-title">${esc(c.title || '新对话')}</span><span class="t-time">${shortAgo(c.updatedAt)}</span></div>
     <div class="p">${esc(c.preview || '')}</div>
-    <div class="item-actions">
-      <button class="mini" data-tune="${c.id}" title="调这个会话（模型 / 上下文 / 标题）">调</button>
-      <button class="mini" data-menu="${c.id}" title="更多">${ICON.dot}</button>
+    <div class="item-actions" data-item-menu>
+      <button class="mini" data-menu="${c.id}" title="更多（调这个会话 / 人格 / 置顶 / 导出 / 删除）">${ICON.dot}</button>
     </div>
   </div>`;
 }
@@ -297,6 +296,10 @@ async function openConversation(id, opts = {}) {
 async function newConversation() {
   if (S.streaming) stopGeneration(true);
   const data = await api('/api/conversations', { method: 'POST', body: { title: '新对话', model: S.settings.model } });
+  if (S.pendingPersona && data && data.conversation && data.conversation.id) {
+    try { await api('/api/conversations/persona', { method: 'POST', body: { convId: data.conversation.id, persona: S.pendingPersona } }); } catch {}
+    S.pendingPersona = null;
+  }
   S.conversations = data.conversations;
   renderSidebar();
   S.conv = data.conversation;
@@ -1022,6 +1025,10 @@ function updateKeyState() {
 async function ensureConversation() {
   if (S.conv) return S.conv;
   const data = await api('/api/conversations', { method: 'POST', body: { title: '新对话', model: S.settings.model } });
+  if (S.pendingPersona && data && data.conversation && data.conversation.id) {
+    try { await api('/api/conversations/persona', { method: 'POST', body: { convId: data.conversation.id, persona: S.pendingPersona } }); } catch {}
+    S.pendingPersona = null;
+  }
   S.conv = data.conversation;
   S.conversations = data.conversations;
   renderSidebar();
@@ -3113,7 +3120,12 @@ async function quitApp() {
 function openConvMenu(id, x, y) {
   const c = S.conversations.find(v => v.id === id);
   if (!c) return;
+  // 行内不再单独放「调」：都收进这个三点菜单
+  const fakeAnchor = { getBoundingClientRect: () => ({ left: x, top: y, right: x, bottom: y, width: 1, height: 1 }) };
   const items = [
+    { label: '调这个会话…', act: () => openTunePopover(id, fakeAnchor) },
+    { label: '生成人格…', act: async () => { if (!S.conv || S.conv.id !== id) await openConversation(id); pmOpenModal('edit'); } },
+    { sep: true },
     { label: '重命名', act: () => renameConversation(id) },
     { label: c.pinned ? '取消置顶' : '置顶', act: () => togglePin(id) },
     { sep: true },
@@ -3255,7 +3267,7 @@ async function toggleSetting(key, on) {
 }
 
 function bindEvents() {
-  $('#newChatBtn').addEventListener('click', () => showWelcome());
+  $('#newChatBtn').addEventListener('click', () => { if (document.getElementById('personaModal')) pmOpenModal('new'); else showWelcome(); });
   $('#brandBtn').addEventListener('click', () => showWelcome());
   $('#collapseBtn').addEventListener('click', () => document.querySelector('.app').classList.toggle('side-collapsed'));
   $('#menuBtn').addEventListener('click', openSidebar);
@@ -3527,6 +3539,9 @@ $('#eventsNavBtn').addEventListener('click', openEventsPage);
       { label: '导出 Markdown', act: () => exportConversation('md') },
       { label: '导出 JSON', act: () => exportConversation('json') },
       { label: '复制整段对话', act: copyWholeConversation },
+      { sep: true },
+      { label: '说话口径…', act: openVoiceMenu },
+      { label: '对话人格…', act: () => pmOpenModal('edit') },
       { sep: true },
       { label: '上下文与记忆…', act: openContextPanel },
       { label: '设置…', act: openSettings },
@@ -6081,3 +6096,174 @@ initSelectionCopy();
 initHoverTips();
 
 boot();
+
+// ---- 对话人格（新建时选一张 / 对话里改）----
+function pmEsc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+  });
+}
+function pmCurConvId() {
+  const el = document.querySelector('.conv-item.active');
+  return el && el.dataset ? String(el.dataset.id || '') : '';
+}
+function pmCloseModal() {
+  const m = document.getElementById('personaModal');
+  if (m) m.classList.add('hidden');
+}
+function pmOpenModal(mode) {
+  const m = document.getElementById('personaModal');
+  const title = document.getElementById('pmTitle');
+  if (!m) return;
+  m.dataset.mode = mode === 'edit' ? 'edit' : 'new';
+  if (title) title.textContent = m.dataset.mode === 'new' ? '新对话的人格' : '这段对话的人格';
+  m.classList.remove('hidden');
+  pmPaint(m.dataset.mode);
+}
+async function pmCards() {
+  try { const d = await api('/api/persona/cards'); return (d && d.cards) || []; } catch (e) { return []; }
+}
+async function pmPaint(mode) {
+  const body = document.getElementById('pmBody');
+  if (!body) return;
+  const cards = await pmCards();
+  const convId = pmCurConvId();
+  let cur = null;
+  if (mode === 'edit' && convId) {
+    try { const d = await api('/api/conversations/persona?convId=' + encodeURIComponent(convId)); cur = (d && d.persona) || null; } catch (e) { cur = null; }
+  }
+  const cardHtml = cards.length
+    ? cards.map(function (c) {
+        return '<button class="pm-opt" data-card="' + pmEsc(c.id) + '"><b>' + pmEsc(c.name) + '</b><span>' + pmEsc(String(c.text || '').slice(0, 60)) + '</span></button>';
+      }).join('')
+    : '<div class="pm-empty">还没存过卡。写一张，或者从既往对话里读一张。</div>';
+  const curHtml = cur ? '<div class="pm-cur">现在：<b>' + pmEsc(cur.name) + '</b><div class="pm-sub">' + pmEsc(cur.text || '') + '</div></div>' : '';
+  const head = mode === 'new'
+    ? '<div class="pm-hint">这段对话要不要带一个人格？</div>'
+    : curHtml + '<div class="pm-hint">改这段对话的人格。</div>';
+  const actions = mode === 'new'
+    ? '<div class="pm-grid"><button class="btn" data-act="none">不用</button><button class="btn" data-act="inherit">继承上一个</button><button class="btn" data-act="derive">读既往对话</button><button class="btn primary" data-act="write">手写一张</button></div>'
+    : '<div class="pm-grid"><button class="btn" data-act="derive">从既往对话读</button><button class="btn primary" data-act="write">手写 / 改</button><button class="btn" data-act="clear">清掉</button></div>';
+  body.innerHTML = head + actions + '<div class="pm-list">' + cardHtml + '</div>';
+}
+function pmWriteForm() {
+  const body = document.getElementById('pmBody');
+  if (!body) return;
+  body.innerHTML =
+    '<div class="pm-form">' +
+    '<input id="pmName" class="pm-input" maxlength="40" placeholder="名字（比如：老周）">' +
+    '<textarea id="pmText" class="pm-input pm-area" maxlength="1200" placeholder="一段设定：他怎么说话、在意什么、不做什么"></textarea>' +
+    '<div class="pm-grid"><button class="btn" data-act="back">返回</button><button class="btn primary" data-act="save">用上</button><button class="btn" data-act="save-card">存成卡并用上</button></div>' +
+    '</div>';
+}
+async function pmDerive() {
+  const body = document.getElementById('pmBody');
+  const m = document.getElementById('personaModal');
+  if (body) body.innerHTML = '<div class="pm-hint">正在读既往对话……</div>';
+  let d = null;
+  try { d = await api('/api/persona/derive', { method: 'POST', body: {} }); } catch (e) { d = null; }
+  if (!d || !d.ok) {
+    if (body) body.innerHTML = '<div class="pm-hint">读不出来：' + pmEsc((d && d.reason) || '没有够多的对话') + '</div><div class="pm-grid"><button class="btn" data-act="back">返回</button></div>';
+    return;
+  }
+  const p = { name: (d.preset && d.preset.label) || '从既往对话读的人格', text: d.text, src: 'derived' };
+  p.profile = { n: d.n, conf: d.conf, traits: d.traits, preset: d.preset, mood: d.mood };
+  if (m) m.dataset.derived = JSON.stringify(p);
+  if (body) {
+    body.innerHTML =
+      '<div class="pm-cur"><b>' + pmEsc(p.name) + '</b><div class="pm-sub">' + pmEsc(p.text) + '</div>' +
+      '<div class="pm-sub">样本 ' + d.n + ' 条 · 置信 ' + Math.round((Number(d.conf) || 0) * 100) + '% · 情绪 ' + pmEsc((d.mood && d.mood.label) || '—') + '</div></div>' +
+      '<div class="pm-grid"><button class="btn" data-act="back">返回</button><button class="btn primary" data-act="use-derived">用上</button><button class="btn" data-act="save-derived">存成卡并用上</button></div>';
+  }
+}
+async function pmApply(persona, forNew) {
+  const mode = forNew ? 'new' : 'edit';
+  if (mode === 'new') {
+    S.pendingPersona = persona || null;
+    pmCloseModal();
+    showWelcome();
+    return;
+  }
+  const convId = pmCurConvId();
+  if (!convId) { S.pendingPersona = persona || null; pmCloseModal(); return; }
+  try { await api('/api/conversations/persona', { method: 'POST', body: { convId: convId, persona: persona || null } }); } catch (e) {}
+  pmCloseModal();
+}
+document.addEventListener('click', async function (ev) {
+  const m = document.getElementById('personaModal');
+  const t = ev.target;
+  if (!m || !t || !t.closest || m.classList.contains('hidden')) return;
+  const mode = m.dataset.mode === 'edit' ? 'edit' : 'new';
+  if (t.closest('#pmClose')) { pmCloseModal(); return; }
+  const cardEl = t.closest('[data-card]');
+  if (cardEl && m.contains(cardEl)) {
+    const cards = await pmCards();
+    const c = cards.filter(function (x) { return x.id === cardEl.dataset.card; })[0];
+    if (c) await pmApply({ id: c.id, name: c.name, text: c.text, src: 'card' }, mode === 'new');
+    return;
+  }
+  const actEl = t.closest('[data-act]');
+  if (!actEl || !m.contains(actEl)) return;
+  const act = actEl.dataset.act;
+  if (act === 'none') { await pmApply(null, true); return; }
+  if (act === 'clear') { await pmApply(null, false); return; }
+  if (act === 'back') { await pmPaint(mode); return; }
+  if (act === 'write') { pmWriteForm(); return; }
+  if (act === 'derive') { await pmDerive(); return; }
+  if (act === 'inherit') {
+    const first = document.querySelector('.conv-item');
+    const id = first && first.dataset ? String(first.dataset.id || '') : '';
+    let p = null;
+    if (id) { try { const d = await api('/api/conversations/persona?convId=' + encodeURIComponent(id)); p = (d && d.persona) || null; } catch (e) {} }
+    const body = document.getElementById('pmBody');
+    if (!p) { if (body) body.innerHTML = '<div class="pm-hint">上一个对话也没有人格。</div><div class="pm-grid"><button class="btn" data-act="back">返回</button></div>'; return; }
+    await pmApply({ name: p.name, text: p.text, src: 'card' }, true);
+    return;
+  }
+  if (act === 'save' || act === 'save-card') {
+    const nameEl = document.getElementById('pmName');
+    const textEl = document.getElementById('pmText');
+    const name = String((nameEl && nameEl.value) || '').trim();
+    const text = String((textEl && textEl.value) || '').trim();
+    if (!name && !text) return;
+    const p = { name: name || '未命名', text: text, src: 'manual' };
+    let saved = null;
+    if (act === 'save-card') { try { const d = await api('/api/persona/cards', { method: 'POST', body: { card: p } }); saved = (d && d.card) || null; } catch (e) {} }
+    await pmApply(saved || p, mode === 'new');
+    return;
+  }
+  if (act === 'use-derived' || act === 'save-derived') {
+    let p = null;
+    try { p = JSON.parse(m.dataset.derived || 'null'); } catch (e) { p = null; }
+    if (!p) return;
+    let saved = null;
+    if (act === 'save-derived') { try { const d = await api('/api/persona/cards', { method: 'POST', body: { card: p } }); saved = (d && d.card) || null; } catch (e) {} }
+    await pmApply(saved || p, mode === 'new');
+    return;
+  }
+});
+(function () {
+  const chip = document.getElementById('convPersonaChip');
+  if (chip) chip.addEventListener('click', function () { pmOpenModal('edit'); });
+})();
+
+
+/* more-menu: voice —— 顶栏的口径下拉已收进 ⋯ 菜单，这里复用同一套 PATCH 逻辑 */
+async function applyVoice(v) {
+  if (!S.conv) { toast('先打开一个对话', 1600); return; }
+  try {
+    const r = await api('/api/conversations/' + S.conv.id, { method: 'PATCH', body: { replyStyle: v } });
+    if (r && r.conversation) S.conv.replyStyle = r.conversation.replyStyle;
+    if (!v) delete S.conv.replyStyle;
+    syncComposerMode();
+    toast(v ? `这个会话改口径：${voiceLabel(v)}` : '这个会话改回跟随设置', 1800);
+  } catch (err) {
+    toast('改口径失败：' + err.message, 4000);
+  }
+}
+function openVoiceMenu() {
+  const own = (S.conv && S.conv.replyStyle) || '';
+  const r = $('#moreBtn').getBoundingClientRect();
+  const list = [['', '口径：跟随设置'], ['human', '活人感'], ['qq', 'QQ 熟人'], ['native', '原生'], ['custom', '只用自定义提示']];
+  openMenu(r.right - 180, r.bottom + 6, list.map(([v, label]) => ({ label: (own === v ? '✓ ' : '') + label, act: () => applyVoice(v) })));
+}

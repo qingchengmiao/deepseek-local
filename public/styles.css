@@ -1398,3 +1398,55 @@ html[data-theme="dark"] .msg-actions { opacity: .42; }
 .pp-hint { display: flex; gap: 8px; padding: 5px 0; font-size: 13px; line-height: 1.5; }
 .pp-idx { flex: none; width: 18px; height: 18px; border-radius: 50%; background: var(--primary-soft); color: var(--primary); font-size: 11px; display: flex; align-items: center; justify-content: center; }
 
+
+/* ---- 对话人格（chip + 小窗）---- */
+.persona-chip{margin-left:8px;font-size:12px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:transparent;color:var(--text-2,inherit);cursor:pointer;transition:border-color .15s,color .15s,background .15s}
+.persona-chip:hover{border-color:var(--primary);color:var(--primary);background:rgba(77,107,254,.07)}
+.persona-chip.on{border-color:var(--primary);color:var(--primary)}
+/* 只作用于对话人格弹窗；.modal-card/.modal-head 是通用类名，别改全局，否则会连累别的弹窗 */
+#personaModal .modal-card{background:var(--bg-2,#fff);border:1px solid var(--border);border-radius:18px;width:min(600px,94vw);max-height:84vh;display:flex;flex-direction:column;padding:0;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.28)}
+#personaModal .modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0;padding:16px 20px 14px;border-bottom:1px solid var(--border)}
+
+/* ---- 对话人格弹窗（只吃 #personaModal 作用域） ---- */
+#personaModal{backdrop-filter:blur(3px)}
+#pmBody{padding:16px 20px 20px;overflow:auto;flex:1}
+#personaModal .modal-head strong{font-size:15px;font-weight:700;letter-spacing:.2px}
+.pm-hint{font-size:12.5px;line-height:1.65;color:var(--text-soft,#888);margin:0 0 12px}
+.pm-grid{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.pm-list{display:flex;flex-direction:column;gap:8px}
+.pm-opt{display:flex;flex-direction:column;gap:3px;text-align:left;padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:transparent;cursor:pointer;transition:border-color .15s,background .15s,transform .15s}
+.pm-opt:hover{border-color:var(--primary);background:rgba(77,107,254,.06);transform:translateY(-1px)}
+.pm-opt b{font-size:13px}
+.pm-opt span{font-size:12px;color:var(--text-soft,#888);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;max-width:100%}
+.pm-empty{font-size:12.5px;color:var(--text-soft,#888);padding:10px 0}
+.pm-cur{border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:12px;font-size:13px;background:rgba(77,107,254,.05)}
+.pm-cur b{font-size:13.5px}
+.pm-sub{font-size:12.5px;line-height:1.65;color:var(--text-soft,#888);margin-top:6px;white-space:pre-wrap}
+.pm-form{display:flex;flex-direction:column;gap:10px}
+.pm-form label{font-size:12px;color:var(--text-soft,#888)}
+.pm-input{width:100%;padding:9px 11px;border:1px solid var(--border);border-radius:10px;background:transparent;color:inherit;font-size:13px;font-family:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
+.pm-input:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(77,107,254,.13)}
+.pm-area{min-height:110px;resize:vertical;line-height:1.65}
+#pmBody button{border:1px solid var(--border);border-radius:10px;padding:7px 12px;background:transparent;color:inherit;font-size:12.5px;cursor:pointer;font-family:inherit;transition:border-color .15s,color .15s,background .15s}
+#pmBody button:hover{border-color:var(--primary);color:var(--primary)}
+#pmBody button[data-act="save"],#pmBody button[data-act="save-card"],#pmBody button[data-act="use-derived"],#pmBody button[data-act="save-derived"],#pmBody button[data-act="inherit"]{background:var(--primary);border-color:var(--primary);color:#fff}
+#pmBody button[data-act="save"]:hover,#pmBody button[data-act="save-card"]:hover,#pmBody button[data-act="use-derived"]:hover,#pmBody button[data-act="save-derived"]:hover,#pmBody button[data-act="inherit"]:hover{filter:brightness(1.07);color:#fff}
+.pm-sep{height:1px;background:var(--border);margin:14px 0}
+.pm-title{font-size:12px;font-weight:700;color:var(--text-soft,#888);letter-spacing:.5px;margin:0 0 8px}
+
+
+/* hide topbar voice + persona chip —— 都收进右上角 ⋯ 菜单了。
+   元素留在 DOM 里：app.js 里 syncComposerMode() 会读 #voiceSel，删掉会抛错。 */
+#voiceSel, #convPersonaChip { display: none !important; }
+
+
+/* bigger dots —— 会话行的 ⋯ 和顶栏的 ⋯ 都做大做明显（原来 26px 淡灰，容易漏看） */
+.conv-item .item-actions { right: 6px; gap: 0; }
+.conv-item .mini[data-menu] {
+  width: 30px; height: 30px; border-radius: 10px;
+  background: var(--hover); color: var(--text-2);
+}
+.conv-item .mini[data-menu] svg { width: 20px; height: 20px; }
+.conv-item .mini[data-menu]:hover { background: var(--border-strong, var(--border)); color: var(--text); }
+.conv-item.active .item-actions { display: flex; }
+#moreBtn { font-size: 20px; font-weight: 700; letter-spacing: 1.5px; }

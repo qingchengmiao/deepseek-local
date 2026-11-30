@@ -73,6 +73,7 @@ import { createPersonaState, describeState, styleHintFromState, suggestTemperatu
 import { createPersonaDims } from './persona-dims.mjs';
 import { splitBubbles, bubblesEnabled } from './reply-bubbles.mjs';
 import { wireOn, styleHints as sandboxStyleHints, bubblesFor as sandboxBubblesFor } from './sandbox-wire.mjs';
+import { loadCards, saveCards, sanitizePersona, derivePersona, moodFromObserve, personaInjectText } from './conv-persona.mjs';
 
 // 气泡投递（默认 off）：只有 REPLY_BUBBLES=1 **且** 沙盒路径才拆；间隔走固定序列，不用随机，便于复现。
 const QQ_BUBBLE_GAPS = [400, 900, 400, 900];
@@ -5973,7 +5974,7 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
 
   // ---- 拼消息
   const out = [];
-  const ownPrompt = String(conv.systemPrompt || settings.systemPrompt || '').trim();
+  const ownPrompt = [String(conv.systemPrompt || settings.systemPrompt || '').trim(), personaInjectText(conv && conv.persona)].filter(Boolean).join('\n\n');
   // 说话口径：会话自己的选择 > QQ 会话默认走熟人语气 > 全局设置
   const isQQConv = conv.source === 'qq' || (settings.qqConvId && conv.id === settings.qqConvId);
   const style = String(conv.replyStyle || (isQQConv ? 'qq' : (settings.replyStyle || 'human')));
@@ -8422,6 +8423,55 @@ stopQQBridge();
       files,
       shadow: { file: shadowFile, exists: rows.length > 0, lines: rows.length, recentHints, last: last ? { t: last.t, conv: last.conv, seed: last.seed || null, preset: last.preset || null, matrix: last.matrix || null, hints: Array.isArray(last.hints) ? last.hints : [] } : null },
     });
+  }
+
+
+  // ---- 对话人格：卡库 / 从既往对话读 / 挂到某段对话上 ----
+  if (pathname === '/api/persona/cards' && method === 'GET') {
+    return sendJson(res, 200, { cards: loadCards(DATA) });
+  }
+  if (pathname === '/api/persona/cards' && (method === 'POST' || method === 'PUT')) {
+    const body = (await readBody(req)) || {};
+    const card = sanitizePersona(body.card);
+    if (!card) return sendJson(res, 400, { error: '卡是空的' });
+    const cards = loadCards(DATA).filter((c) => c.id !== card.id);
+    cards.unshift(card);
+    const saved = saveCards(DATA, cards.slice(0, 60));
+    return sendJson(res, 200, { ok: true, card, cards: saved });
+  }
+  const mCard = pathname.match(/^\/api\/persona\/cards\/([A-Za-z0-9_-]+)$/);
+  if (mCard && method === 'DELETE') {
+    const saved = saveCards(DATA, loadCards(DATA).filter((c) => c.id !== mCard[1]));
+    return sendJson(res, 200, { ok: true, cards: saved });
+  }
+  if (pathname === '/api/persona/derive' && method === 'POST') {
+    const idx = await loadIndex();
+    const list = Array.isArray(idx) ? idx : idx && Array.isArray(idx.conversations) ? idx.conversations : [];
+    const convs = [];
+    for (const it of list.slice(0, 24)) {
+      if (!it || !it.id) continue;
+      try {
+        const c = await loadConversation(String(it.id));
+        if (c && Array.isArray(c.messages) && c.messages.length) convs.push(c);
+      } catch {}
+    }
+    const prof = derivePersona({ convs });
+    prof.mood = moodFromObserve(DATA);
+    return sendJson(res, 200, prof);
+  }
+  if (pathname === '/api/conversations/persona' && method === 'GET') {
+    const q = new URL(req.url, 'http://127.0.0.1');
+    const conv = await loadConversation(String(q.searchParams.get('convId') || ''));
+    if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+    return sendJson(res, 200, { persona: sanitizePersona(conv.persona) });
+  }
+  if (pathname === '/api/conversations/persona' && method === 'POST') {
+    const body = (await readBody(req)) || {};
+    const conv = await loadConversation(String(body.convId || ''));
+    if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+    conv.persona = sanitizePersona(body.persona);
+    await saveConversation(conv);
+    return sendJson(res, 200, { ok: true, persona: conv.persona || null, conversation: summarize(conv) });
   }
 
   const mConv = pathname.match(/^\/api\/conversations\/([A-Za-z0-9_-]+)(?:\/(.*))?$/);

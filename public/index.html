@@ -129,6 +129,7 @@
         <span id="convMeta" class="conv-meta"></span>
       </div>
       <div class="top-actions">
+                <button class="chip persona-chip" id="convPersonaChip" title="这段对话的人格（点一下改）">对话人格</button>
         <button class="ctx-badge hidden" id="ctxBadge" title="上下文与记忆">
           <span class="ctx-bar"><i id="ctxFill"></i></span>
           <span id="ctxLabel">上下文</span>
@@ -250,5 +251,11 @@
 <script src="/md.js"></script>
 <script src="/app.js?v=20261128a"></script>
 <script src="/live2d-import.js"></script>
+<div class="modal-mask hidden" id="personaModal">
+  <div class="modal-card">
+    <div class="modal-head"><b id="pmTitle">对话人格</b><button class="icon-btn" id="pmClose" title="关掉">×</button></div>
+    <div class="modal-body" id="pmBody"></div>
+  </div>
+</div>
 </body>
 </html>
