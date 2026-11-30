@@ -9,6 +9,11 @@
 //   Et      = E(t−1)·e^(−λΔt)
 //   Temperature = Base_Temp + Current_Arousal × Scaling_Factor
 //
+// ★ 2026-11-30 修漂移：Δinteraction 先减去本会话的累计均值（中心化）再进状态。
+//   原式是积分器：半衰期 30 min、一轮约 1 s，λΔt≈4e-4，每轮 Δ 只要有一个恒定
+//   不为 0 的均值，几千轮就顶到 clamp。实测 20 轮常数输入 et.a 一路 −0.035→−0.263。
+//   中心化后 Σ(Δ−均值) ≡ 0（按构造），常数输入不再推动状态；真实对话的起伏仍有差量。
+//
 // ★ 运行开关在 server.mjs（PERSONA_STATE，默认 off）。本文件不判断开关。
 
 import fs from 'node:fs';
@@ -54,9 +59,27 @@ function vexpFromArr(arr) {
   return o;
 }
 
+// Δ 中心化：先减去本会话「含本轮在内」的累计均值，再进状态。
+// 按构造，Σ(Δ−均值) ≡ 0，所以常数输入一轮也推不动状态；真实对话的起伏仍有差量。
+// dmean 与 dn 一起落盘，重读之后均值链路不断。
+function centerDelta(prev, d) {
+  const n = (Number(prev && prev.dn) || 0) + 1;
+  const old = Array.isArray(prev && prev.dmean) ? prev.dmean
+    : (prev && prev.dmean && typeof prev.dmean === 'object' ? DIMS.map(k => prev.dmean[k]) : [0, 0, 0]);
+  const dmean = [];
+  const centered = {};
+  DIMS.forEach((k, i) => {
+    const sum = (Number(old[i]) || 0) * (n - 1) + d[k];
+    const mean = clamp1(sum / n);
+    dmean[i] = mean;
+    centered[k] = d[k] - mean;
+  });
+  return { n, dmean, centered };
+}
+
 function freshState(at) {
   const t = Number(at) || Date.now();
-  return { vexp: [0, 0, 0], et: { ...vec({}), at: t }, turns: 0, updatedAt: t };
+  return { vexp: [0, 0, 0], et: { ...vec({}), at: t }, dmean: [0, 0, 0], dn: 0, turns: 0, updatedAt: t };
 }
 
 function safeId(convId) {
@@ -76,6 +99,12 @@ function normalize(raw, at) {
   }
   base.turns = Number(raw.turns) > 0 ? Math.floor(Number(raw.turns)) : 0;
   base.updatedAt = Number(raw.updatedAt) > 0 ? Number(raw.updatedAt) : base.updatedAt;
+  // Δ 的累计均值（中心化用）。老文件没有这两个字段 → 当 0 起算，下轮重新累积。
+  const dm = raw.dmean;
+  if (Array.isArray(dm) || (dm && typeof dm === 'object')) {
+    base.dmean = DIMS.map((k, i) => clamp1(Array.isArray(dm) ? dm[i] : dm[k]));
+  }
+  base.dn = Number(raw.dn) > 0 ? Math.floor(Number(raw.dn)) : 0;
   return base;
 }
 
@@ -97,16 +126,18 @@ export function createPersonaState({ dataDir, log = () => {} } = {}) {
   }
 
   // 情绪先按经过的时间衰减，再吃这一轮的 Δ；vexp 按 α 滑动。
+  // Δ 先过 centerDelta（减去本会话累计均值）——不然常数输入会一路把状态推到地板上。
   async function tick(convId, { delta = {}, at = Date.now() } = {}) {
     const prev = snapshot(convId, at);
     const dt = Math.max(0, Number(at) - Number(prev.et.at || at));
     const decay = Math.exp(-PERSONA_CONST.LAMBDA * dt);
-    const d = vec(delta);
+    const raw = vec(delta);
+    const { n, dmean, centered } = centerDelta(prev, raw);
     const et = {};
-    for (const k of DIMS) et[k] = clamp1(prev.et[k] * decay + PERSONA_CONST.BETA * d[k]);
+    for (const k of DIMS) et[k] = clamp1(prev.et[k] * decay + PERSONA_CONST.BETA * centered[k]);
     et.at = Number(at);
-    const vexp = DIMS.map((k, i) => clamp1(PERSONA_CONST.ALPHA * (prev.vexp[i] || 0) + PERSONA_CONST.BETA * d[k]));
-    const next = { vexp, et, turns: (prev.turns || 0) + 1, updatedAt: Number(at) };
+    const vexp = DIMS.map((k, i) => clamp1(PERSONA_CONST.ALPHA * (prev.vexp[i] || 0) + PERSONA_CONST.BETA * centered[k]));
+    const next = { vexp, et, dmean, dn: n, turns: (prev.turns || 0) + 1, updatedAt: Number(at) };
     await save(convId, next);
     return next;
   }

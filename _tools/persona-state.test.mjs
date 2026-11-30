@@ -1,95 +1,165 @@
-// persona-state.mjs 的回归测试。直接 node 跑（本机沙箱禁 named pipe，node --test 起不来）。
+// persona-state 的直跑测试（不走 node --test：本机沙箱禁 named pipe）。
 //   node _tools/persona-state.test.mjs
-// 五条：半衰期、两次 tick 单调、落盘重读一致、坏 JSON 不崩、clamp。
+//
+// 2026-11-30 修漂移之后，Δ 会先减本会话累计均值，所以「tick 一次就有情绪」这条不成立了：
+// 常数输入按构造推不动状态，第一轮恒为 0。要造出非零状态，必须直接写种子文件。
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createPersonaState, PERSONA_CONST, describeState, suggestTemperature, deltaFromTurn } from '../persona-state.mjs';
+import {
+  createPersonaState, PERSONA_CONST, describeState, suggestTemperature, deltaFromTurn,
+} from '../persona-state.mjs';
 
+const T0 = Date.UTC(2026, 10, 30, 7, 0, 0);
+let checks = 0;
 let fails = 0;
+
 function check(name, cond, extra = '') {
+  checks++;
   if (cond) {
-    console.log(`  ok   ${name}${extra ? '  ' + extra : ''}`);
+    console.log('ok    ' + name + (extra ? '  ' + extra : ''));
   } else {
     fails++;
-    console.log(`  FAIL ${name}${extra ? '  ' + extra : ''}`);
+    console.log('FAIL  ' + name + (extra ? '  ' + extra : ''));
   }
 }
 
 const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'persona-test-'));
-const ps = createPersonaState({ dataDir: root });
-const T0 = Date.UTC(2026, 10, 30, 7, 0, 0);
+const dataDir = path.join(root, 'data');
+await fsp.mkdir(path.join(dataDir, 'persona'), { recursive: true });
+const P = createPersonaState({ dataDir });
 
-// 1) 30 分钟后情绪幅度减半：先给一个很大的 a，再空跑 30 分钟（delta=0）
+function seed(convId, state) {
+  fs.writeFileSync(P.fileOf(convId), JSON.stringify(state));
+}
+
+function snapshot(convId, at) {
+  return P.snapshot(convId, at);
+}
+
+// ---------------------------------------------------------------- 1. 半衰期
+// 种子把 et.a 放 0.5、dmean 对齐，再空跑一个半衰期：centered 恒 0，只剩衰减。
+seed('half', { vexp: [0, 0, 0], et: { v: 0, a: 0.5, d: 0, at: T0 }, dmean: [0, 0, 0], dn: 5, turns: 5, updatedAt: T0 });
 {
-  await ps.tick('half', { delta: { v: 0, a: 1, d: 0 }, at: T0 });
-  const before = ps.snapshot('half', T0).et.a;
-  await ps.tick('half', { delta: { v: 0, a: 0, d: 0 }, at: T0 + PERSONA_CONST.HALF_LIFE_MS });
-  const after = ps.snapshot('half', T0 + PERSONA_CONST.HALF_LIFE_MS).et.a;
+  const before = snapshot('half', T0).et.a;
+  await P.tick('half', { delta: {}, at: T0 + PERSONA_CONST.HALF_LIFE_MS });
+  const after = snapshot('half', T0 + PERSONA_CONST.HALF_LIFE_MS).et.a;
   const ratio = after / before;
-  check('30 min 后 a 减半', Math.abs(ratio - 0.5) < 0.02, `ratio=${ratio.toFixed(4)}`);
+  check('30 min 后 a 减半', Math.abs(ratio - 0.5) < 0.02, 'ratio=' + ratio.toFixed(4));
 }
 
-// 2) 同一方向连续两次 tick 单调递增
+// ---------------------------------------------------------------- 2. 常数输入 200 轮不漂移（指挥台验收①）
 {
-  await ps.tick('mono', { delta: { v: 0.5, a: 0.5, d: 0.5 }, at: T0 });
-  const s1 = ps.snapshot('mono', T0).vexp[0];
-  await ps.tick('mono', { delta: { v: 0.5, a: 0.5, d: 0.5 }, at: T0 + 1000 });
-  const s2 = ps.snapshot('mono', T0 + 1000).vexp[0];
-  await ps.tick('mono', { delta: { v: 0.5, a: 0.5, d: 0.5 }, at: T0 + 2000 });
-  const s3 = ps.snapshot('mono', T0 + 2000).vexp[0];
-  check('两次 tick 单调升', s1 < s2 && s2 < s3, `${s1.toFixed(3)} < ${s2.toFixed(3)} < ${s3.toFixed(3)}`);
+  const conv = 'const200';
+  const series = [];
+  for (let i = 0; i < 200; i++) {
+    const s = await P.tick(conv, { delta: { v: 0, a: -0.08, d: 0 }, at: T0 + i * 1000 });
+    series.push(s.et.a);
+  }
+  const maxAbs = Math.max(...series.map(x => Math.abs(x)));
+  check('常数输入 200 轮 max|et.a| < 0.05', maxAbs < 0.05, 'max=' + maxAbs.toFixed(6));
+
+  const tail = series.slice(-20);
+  const diffs = tail.slice(1).map((x, i) => x - tail[i]);
+  // |diff| < 1e-9 视为 0：均值累加有浮点残差（实测 1e-18/轮），
+  // 不该被当成「单向漂移」；真正的漂移是每轮 1e-3 量级。
+  const EPS = 1e-9;
+  const allNeg = diffs.every(d => d < -EPS);
+  const allPos = diffs.every(d => d > EPS);
+  const maxDiff = Math.max(...diffs.map(Math.abs));
+  check('末尾 20 轮不单向', !allNeg && !allPos, 'max|diff|=' + maxDiff.toExponential(2));
 }
 
-// 3) 落盘后重读一致（新实例、同目录）
+// ---------------------------------------------------------------- 3. 中心化之后仍有响应（交替 ±0.5）
 {
-  const first = await ps.tick('persist', { delta: { v: 0.2, a: -0.3, d: 0.1 }, at: T0 });
-  const again = createPersonaState({ dataDir: root }).snapshot('persist', T0);
-  const same = ['v', 'a', 'd'].every(k => Math.abs(first.et[k] - again.et[k]) < 1e-9)
-    && first.vexp.every((x, i) => Math.abs(x - again.vexp[i]) < 1e-9)
-    && first.turns === again.turns;
-  check('落盘重读一致', same, `file=${path.basename(ps.fileOf('persist'))}`);
-  const raw = JSON.parse(fs.readFileSync(ps.fileOf('persist'), 'utf8'));
-  check('落盘字段齐全', ['vexp', 'et', 'turns', 'updatedAt'].every(k => k in raw), Object.keys(raw).join(','));
-  // 规格：vexp 必须是 [v,a,d] 数组，长度 3、全是有限数
-  check('vexp 是长度 3 的数组', Array.isArray(raw.vexp) && raw.vexp.length === 3
-    && raw.vexp.every(x => Number.isFinite(x)), JSON.stringify(raw.vexp));
+  const conv = 'alt200';
+  const series = [];
+  for (let i = 0; i < 200; i++) {
+    const a = (i % 2 === 0) ? -0.5 : 0.5;
+    const s = await P.tick(conv, { delta: { v: 0, a, d: 0 }, at: T0 + i * 1000 });
+    series.push(s.et.a);
+  }
+  const maxAbs = Math.max(...series.map(x => Math.abs(x)));
+  check('交替输入有响应（|et.a| > 0.01）', maxAbs > 0.01, 'max=' + maxAbs.toFixed(4));
+  // 这是人为造的最坏输入（每轮反向 ±0.5）：累计均值追不上方波，Σcentered 不是 0，
+  // 实测 200 轮爬到 0.2336，约按 log(n) 慢涨。钉一个 200 轮的上界，防止它变成指数。
+  check('交替输入 200 轮内不越 0.3', maxAbs <= 0.3, 'max=' + maxAbs.toFixed(4));
+  const last = snapshot(conv, T0 + 199000);
+  check('vexp 始终在 [-1,1]', last.vexp.every(x => x <= 1 && x >= -1), JSON.stringify(last.vexp));
 }
 
-// 4) 坏 JSON 不崩，当全新处理
+// ---------------------------------------------------------------- 4. 落盘重读一致 + 字段齐全
 {
-  await fsp.writeFile(ps.fileOf('broken'), '{ this is not json ');
-  let snap = null, crashed = '';
-  try { snap = ps.snapshot('broken', T0); } catch (e) { crashed = e.message; }
-  check('坏 JSON 不崩', !crashed && snap && snap.turns === 0, crashed || `turns=${snap && snap.turns}`);
-  const next = await ps.tick('broken', { delta: { v: 0.1, a: 0.1, d: 0.1 }, at: T0 });
-  check('坏 JSON 之后还能写', next.turns === 1, `turns=${next.turns}`);
+  const conv = 'persist';
+  const first = await P.tick(conv, { delta: { v: 0.2, a: 0.4, d: -0.1 }, at: T0 });
+  const again = P.snapshot(conv, T0);
+  check('落盘重读一致', again.vexp.every((x, i) => Math.abs(x - first.vexp[i]) < 1e-9)
+    && Math.abs(again.et.a - first.et.a) < 1e-9, 'file=' + path.basename(P.fileOf(conv)));
+  const raw = JSON.parse(fs.readFileSync(P.fileOf(conv), 'utf8'));
+  check('落盘字段齐全',
+    Object.prototype.hasOwnProperty.call(raw, 'vexp') && Object.prototype.hasOwnProperty.call(raw, 'et')
+    && Object.prototype.hasOwnProperty.call(raw, 'dmean') && Object.prototype.hasOwnProperty.call(raw, 'dn')
+    && Object.prototype.hasOwnProperty.call(raw, 'turns') && Object.prototype.hasOwnProperty.call(raw, 'updatedAt'),
+    Object.keys(raw).join(','));
+  check('vexp 是长度 3 的数组',
+    Array.isArray(raw.vexp) && raw.vexp.length === 3 && raw.vexp.every(x => Number.isFinite(x)),
+    JSON.stringify(raw.vexp));
+  check('dmean 是长度 3 的数组',
+    Array.isArray(raw.dmean) && raw.dmean.length === 3 && raw.dmean.every(x => Number.isFinite(x)),
+    JSON.stringify(raw.dmean));
 }
 
-// 5) clamp 到 [-1, 1]
+// ---------------------------------------------------------------- 5. 坏 JSON 不崩
 {
-  let s = null;
-  for (let i = 0; i < 30; i++) s = await ps.tick('clamp', { delta: { v: 1, a: 1, d: -1 }, at: T0 + i * 1000 });
-  const inside = s.vexp.every(x => x <= 1 && x >= -1) && ['v', 'a', 'd'].every(k => s.et[k] <= 1 && s.et[k] >= -1);
-  check('clamp 在 [-1,1]', inside, `vexp=${JSON.stringify(s.vexp)} et.a=${s.et.a.toFixed(3)}`);
+  const conv = 'broken';
+  fs.writeFileSync(P.fileOf(conv), '{ this is not json ');
+  const s = snapshot(conv, T0);
+  check('坏 JSON 不崩', s.turns === 0, 'turns=' + s.turns);
+  const after = await P.tick(conv, { delta: { v: 0, a: 0.1, d: 0 }, at: T0 + 1000 });
+  check('坏 JSON 之后还能写', after.turns === 1, 'turns=' + after.turns);
 }
 
-// 附：影子输出里不带数字（中性状态故意返回空串，所以这里先把 arousal 顶上去）
+// ---------------------------------------------------------------- 6. clamp
 {
-  let s = null;
-  for (let i = 0; i < 3; i++) s = await ps.tick('shadow', { delta: { v: 0.8, a: 1, d: 0.5 }, at: T0 + i * 1000 });
-  const line = describeState(s);
-  const neutral = describeState({ vexp: [0, 0, 0], et: { v: 0, a: 0, d: 0, at: T0 }, turns: 1 });
-  check('中性状态不出声音', neutral === '', JSON.stringify(neutral));
-  const sug = suggestTemperature(1.0, s);
-  check('影子描述不带数字', line.length > 0 && line.length <= 60 && !/[0-9]/.test(line), line || '(空)');
-  check('温度建议可算', Number.isFinite(sug.to) && sug.to >= 0 && sug.to <= 2, `${sug.from} → ${sug.to}`);
-  const d = deltaFromTurn({ route: 'inject', tier: 'plan', score: 0.7, reply: '行吧，那就这样', user: '烦死了' });
-  check('delta 可按情绪层算', d.v < 0 && d.a !== 0, JSON.stringify(d));
+  const conv = 'clamp';
+  seed(conv, { vexp: [9, -9, 0.5], et: { v: 9, a: -9, d: 0.2, at: T0 }, dmean: [0, 0, 0], dn: 3, turns: 3, updatedAt: T0 });
+  const s = snapshot(conv, T0);
+  check('clamp 在 [-1,1]', s.vexp.every(x => x <= 1 && x >= -1) && s.et.a === -1,
+    'vexp=' + JSON.stringify(s.vexp) + ' et.a=' + s.et.a.toFixed(3));
 }
 
-await fsp.rm(root, { recursive: true, force: true });
-console.log(fails === 0 ? '\nPASS  persona-state（全部通过）' : `\nFAIL  persona-state（${fails} 条失败）`);
+// ---------------------------------------------------------------- 7. 影子描述
+{
+  const neutral = snapshot('nobody', T0);
+  check('中性状态不出声音', describeState(neutral) === '', JSON.stringify(describeState(neutral)));
+
+  seed('warm', { vexp: [0, 0, 0], et: { v: 0.4, a: 0.45, d: 0.1, at: T0 }, dmean: [0, 0, 0], dn: 5, turns: 5, updatedAt: T0 });
+  const line = describeState(snapshot('warm', T0));
+  check('影子描述不带数字', line.length > 0 && line.length <= 60 && !/[0-9]/.test(line), line);
+}
+
+// ---------------------------------------------------------------- 8. 温度换算
+{
+  seed('temp', { vexp: [0, 0, 0], et: { v: 0, a: 0.45, d: 0, at: T0 }, dmean: [0, 0, 0], dn: 5, turns: 5, updatedAt: T0 });
+  const sug = suggestTemperature(1, snapshot('temp', T0));
+  check('suggestTemperature 随 arousal 变', sug.to === 1.11 && Math.abs(sug.arousal - 0.45) < 1e-9,
+    sug.from + ' → ' + sug.to + ' arousal=' + sug.arousal);
+  const zero = suggestTemperature(1, snapshot('nobody', T0));
+  check('中性时温度不动', zero.to === zero.from, zero.from + ' → ' + zero.to);
+}
+
+// ---------------------------------------------------------------- 9. Δ 折算
+{
+  const d = deltaFromTurn({ route: 'inject', score: 0.4, reply: '嗯。', user: '算了' });
+  check('delta 可按情绪层算', d.v < 0 && Number.isFinite(d.a) && Number.isFinite(d.d), JSON.stringify(d));
+  const calm = deltaFromTurn({ reply: '好', user: '行' });
+  check('delta 无信号时幅度小', Math.abs(calm.v) <= 0.2 && Math.abs(calm.a) <= 0.15, JSON.stringify(calm));
+}
+
+await fsp.rm(root, { recursive: true, force: true }).catch(() => {});
+
+console.log('');
+console.log((fails === 0 ? 'PASS  persona-state（全部通过）' : `FAIL  persona-state（${fails} 项没过）`) + `  断言数=${checks}`);
 process.exit(fails === 0 ? 0 : 1);
