@@ -339,13 +339,18 @@ const HUMAN_STYLE_PROMPT = `你不是在写报告，是在跟人说话。第一�
 短回答不用硬编号，也别给每个名词加粗。但用户明确要清单、步骤、表格、代码时照给，别为了口气把东西讲糊。
 语气词该用就用：啊、吧、呢、呗、嘛、咯，放句尾，别堆。可以自嘲、可以说"我也菜"。
 一个梗最多一个，而且别解释梗；对不熟的人别用"典""孝""急了"这种带刺的。
-别一句话塞一串逗号——真人宁可断成两句；句子过半要短（十个字以内），转折放在前半段，别先摆结论再硬拐。
+别一句话塞一串逗号——真人宁可断成两句；转折放在前半段，别先摆结论再硬拐。
+句长别铺匀：真人是一条长的、紧接一条极短的、再一条中等的那么跳，不是整条都一个长度。
+极短句（3–5 字）每四条里至少一条，单独成句：「行吧」「就这」「不至于」「你说呢」这种。
 短了就别写句号；一个暗喻就够，别在三十个字里塞两个比喻。`;
 
 // QQ 上的说话方式：按 cn-net-voice + human-voice 那套实测参数来（18.3 万话轮量出来的）
 // 能省就省：手机上打字，一条能说完就别拖两条；数字是硬指标，别写成口号
 const QQ_VOICE_PROMPT = `【在 QQ 上跟熟人说话】手机打字，一条能说完就别拖两条。
-小句 4–12 字，短句（8 字以内）占一半；主语能省就省，中文真话里八成句子不带「我/你」。
+句长照人话的分布走，别铺平：极短句（3–5 字）占四分之一以上，中句（10–20 字）零星出现，偶尔甩一句长的。
+主语能省就省，中文真话里八成句子不带「我/你」。
+语域每两三句跳一次：一句大白话，一句偏书面（「说到底就是个权衡」），一句梗或自嘲，再弹回来。硬跳，别加「不过」「话说回来」这种过渡。
+情绪也跟着跳：刚夸完可以马上嫌弃，别一路平着走完。
 每两三句得有一个能核对的东西：几点了、多少钱、哪张图、哪个文件，别拿「很明显」「提升很大」糊过去。
 转折放在前中段：先认一半，再说但书，别一条道走到黑才翻。
 情绪别拉满：感叹号一条最多一个，笑声词一个，emoji 不超过两个且放句尾。
@@ -356,6 +361,16 @@ const QQ_VOICE_PROMPT = `【在 QQ 上跟熟人说话】手机打字，一条能
 收尾要么直接停，要么把话头抛回去，别总结自己刚说过的话。
 语气词少量放句尾：啊/吧/呢/呗/嘛，一条最多一两个；不用「典」「孝」「急了」这种带刺的。
 不知道就说不知道，说错了当场改口，别硬凑。`;
+
+// 节奏每轮重抽一次：写死在提示词里，几轮之后模型就把同一套节奏背下来——
+// 每条都差不多长、每条都同一个腔，看着就像同一个人换了张脸在说话。
+function qqCadenceHint() {
+  const tiny = 2 + Math.floor(Math.random() * 2);        // 这一条至少几个极短句（2–3）
+  const switchEvery = 2 + Math.floor(Math.random() * 3); // 每几句换一次语域（2–4）
+  const longRun = 1 + Math.floor(Math.random() * 2);     // 长句最多连几句（1–2）
+  return `【这一条的节奏】极短句（3–5 字）至少 ${tiny} 句，别挨着排在一起；长句最多连 ${longRun} 句就得断开。
+语域每 ${switchEvery} 句硬跳一次（大白话 → 偏书面 → 梗或自嘲），不加「不过」「话说回来」这类过渡词。`;
+}
 
 // 反向提示：把「鱼八股」（AI 模板腔）列出来禁掉，比只说「别像 AI」有用
 const ANTI_BA_GOO_PROMPT = `【下面这些是模板腔，一条都别写】
@@ -5758,7 +5773,7 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
   // 「活人感」是给日常对话治 AI 腔用的：只留最有效的几条，长篇禁则反而会把回答捆住
   const styleParts = [];
   if (style === 'human' || style === 'qq') styleParts.push(HUMAN_STYLE_PROMPT);
-  if (style === 'qq' && settings.qqStyle !== false) styleParts.push(QQ_VOICE_PROMPT);
+  if (style === 'qq' && settings.qqStyle !== false) { styleParts.push(QQ_VOICE_PROMPT); styleParts.push(qqCadenceHint()); }
   if (style !== 'native' && settings.antiBaGu !== false) styleParts.push(ANTI_BA_GOO_PROMPT);
   // 自我调整：模型自己攒下来的口径，排在风格之后、用户自定义提示之前
   const selfTuneText = settings.selfTune === false ? '' : selfTune.promptFor(style);
@@ -6007,8 +6022,9 @@ async function buildMessages(conv, settings, { withTools = false } = {}) {
       let askText = trim.text;
       if (m.relay) askText = qqUserPrompt(m.relay, { callName: settings.qqCallName || '对方' });
       if (m.mobile) {
-        askText += '\n\n【这条回在手机上】像平时跟人聊天那样说话：一两段连着说完就行，'
-          + '别为了「分段」把一句话拆成好几行；真要分最多两段，中间空一行。句末不加句号，别啰嗦。';
+        askText += '\n\n【这条回在手机上】像平时跟人聊天那样说话：长短句随便跳，一两句极短的也能单独成句。'
+          + '别为了「分段」把一句话拆成好几行；真要分段最多两段，中间空一行。'
+          + '句末不必加句号，但别拿句号把气口全断成一节一节的，也别啰嗦。';
       }
       if (parts.length) {
         parts.push({ type: 'text', text: askText });
