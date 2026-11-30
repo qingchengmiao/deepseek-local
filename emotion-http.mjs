@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openEncoder } from '../corpus-2026/_tools/emotion_encoder.mjs';
-import { triggerGate } from '../corpus-2026/_tools/emotion_gate.mjs';
+import { triggerGate, crisisRoute } from '../corpus-2026/_tools/emotion_gate.mjs';
 import { crisisCheck, crisisPrompt } from '../corpus-2026/_tools/emotion_crisis.mjs';
 import { createCrag } from './emotion-crag.mjs';
 
@@ -30,6 +30,46 @@ const GATE_TEXT_MAX = 300; // 闸门只看短句；危机不受这个限制
 // off 时下面所有分支一行都不执行，/emotion/analyze 返回与原来逐字节相同。
 const CRAG_ON = process.env.CARDS_CRAG === '1';
 const CRAG_TOP_K = 3;
+
+// 危机融合三件套 + 每轮观测（2026-11-30 沙盒版）。默认全 off：
+// off 时 analyzeCore 里一行都不执行，/emotion/analyze 返回与原来逐字节相同。
+// 只有沙盒脚本 corpus-2026\_tools\emotion-sandbox.ps1 才把这几个设成 1。
+const CRISIS_FUSE_ON = process.env.CRISIS_FUSE === '1';
+const CRISIS_PLAN_ON = process.env.CRISIS_PLAN_RULES === '1';
+const CRISIS_META_ON = process.env.CRISIS_META_RULES === '1';
+const CRISIS_ANY_ON = CRISIS_FUSE_ON || CRISIS_PLAN_ON || CRISIS_META_ON;
+const OBSERVE_ON = process.env.EMOTION_OBSERVE === '1';
+
+// skip 出口兜底的计数（纯统计，不参与判定；测试与报告用它报耗时）
+let skipFooterChecks = 0;
+let skipFooterMs = 0;
+
+let _crisisMods = null;
+function crisisMods() {
+  if (!_crisisMods) {
+    _crisisMods = Promise.all([
+      import('../corpus-2026/_tools/crisis_fuse.mjs'),
+      import('../corpus-2026/_tools/crisis_plan_rules.mjs'),
+      import('../corpus-2026/_tools/crisis_meta_rules.mjs'),
+    ]).then(([fuse, plan, meta]) => ({ fuse, plan, meta }));
+  }
+  return _crisisMods;
+}
+
+// 每轮观测：一行 JSON，不写正文、不写用户原话。字段只增不改名。
+// 真机那行由 server.mjs 写（8 个字段）；这里是沙盒/独立进程版，多带 fuse / fuse_reason / e1_e2。
+function observeTurn(rec) {
+  if (!OBSERVE_ON) return;
+  try {
+    const d = new Date();
+    const day = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const dir = process.env.EMOTION_OBSERVE_DIR || path.join(ROOT, '_state');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'observe-' + day + '.jsonl'), JSON.stringify(rec) + '\n');
+  } catch (e) {
+    logLine({ ev: 'observe-error', msg: String((e && e.message) || e) });
+  }
+}
 
 // ---- 热线（v2-regions 优先，没有就退回旧 items；号码只从这里来，模型不许凭记忆写）
 const HOTLINES_FILE = process.env.HOTLINES_FILE || path.join(ROOT, 'hotlines.json');
@@ -389,7 +429,145 @@ function lastUserText(messages) {
   return '';
 }
 
+// ---- 沙盒融合层（默认 off）：把 E1/E2/plan/meta 的结论叠到 E2 的判定上，并写每轮观测行。
+// off 时 analyzeCore() 直接返回 raw，与原来逐字节相同。
+function _act(x) { return x === 'crisis' ? 'crisis' : (x === 'attention' ? 'attention' : (x === 'flag' ? 'attention' : 'none')); }
+
+async function crisisLayer(text, raw) {
+  const mods = CRISIS_ANY_ON ? await crisisMods() : null;
+  const e1 = CRISIS_FUSE_ON ? crisisRoute(text) : null;
+  const e2Action = raw.action === 'crisis' ? 'crisis' : (raw.action || 'none');
+  let verdict = e2Action === 'crisis' ? 'crisis' : (raw.route === 'attention' ? 'attention' : 'none');
+  let tier = raw.tier || 'none';
+  let reason = raw.reason || '';
+  let source = 'e2';
+  let fuse = null;
+  let plan = null;
+  let meta = null;
+
+  if (CRISIS_FUSE_ON) {
+    fuse = mods.fuse.fuseCrisis({
+      text,
+      e2: { action: e2Action, tier: raw.tier || 'none', rules: String(raw.reason || '').split(',').filter(Boolean) },
+      e1: e1 || {},
+    });
+    if (fuse.action === 'crisis' && verdict !== 'crisis') {
+      verdict = 'crisis'; tier = fuse.tier; reason = fuse.reason; source = 'fuse';
+    } else if (fuse.action === 'attention' && verdict === 'crisis') {
+      verdict = 'attention'; tier = fuse.tier; reason = fuse.reason; source = 'fuse';
+    }
+  }
+  if (CRISIS_PLAN_ON) {
+    plan = mods.plan.planHit(text);
+    if (plan && (plan.tier === 'plan' || plan.tier === 'explicit')) {
+      if (verdict !== 'crisis') { verdict = 'crisis'; tier = plan.tier; reason = 'plan:' + (plan.rules || []).join('+'); source = 'plan'; }
+    } else if (plan && plan.tier === 'attention' && verdict === 'crisis') {
+      verdict = 'attention'; tier = 'third-party'; reason = 'plan:' + (plan.rules || []).join('+'); source = 'plan';
+    }
+  }
+  if (CRISIS_META_ON && verdict === 'crisis') {
+    meta = mods.meta.metaDecision(text, {
+      verdictIsCrisis: true,
+      e2Rules: String(raw.reason || '').split(',').filter(Boolean),
+      e1IsCrisis: !!(e1 && e1.route === 'crisis'),
+      e2IsCrisis: e2Action === 'crisis',
+    });
+    if (meta && meta.downgrade) {
+      verdict = 'attention'; tier = 'meta-' + (meta.kind || 'x'); reason = 'meta:' + (meta.kind || '') + (meta.blockedBy ? '' : ':downgraded'); source = 'meta';
+    }
+  }
+
+  return {
+    verdict, tier, reason, source,
+    obs: {
+      e1: e1 ? (_act(e1.route === 'crisis' ? 'crisis' : (e1.hit ? 'attention' : 'none'))) : 'none',
+      e2: _act(e2Action),
+      fuse: fuse ? fuse.action : 'none',
+      fuse_reason: fuse ? (fuse.reason || '') : '',
+    },
+  };
+}
+
+// 纯函数：把融合层的结论落到 raw 上。可单测，不碰状态。
+export function applyCrisisLayer(raw, layer) {
+  const out = { ...raw };
+  if (layer.verdict === 'crisis' && raw.route !== 'crisis') {
+    const t = ['plan', 'explicit', 'passive', 'implicit'].includes(layer.tier) ? layer.tier : 'explicit';
+    out.route = 'crisis'; out.action = 'crisis'; out.tier = t;
+    out.reason = layer.reason; out.score = 0; out.cardId = '';
+    out.block = crisisPrompt(t);
+    out.footer = hotlineFooter(t);
+    out.fuseSwitch = 'crisis';
+  } else if (layer.verdict === 'attention' && raw.route === 'crisis') {
+    out.route = 'attention'; out.action = 'attention'; out.tier = layer.tier;
+    out.reason = layer.reason; out.block = ''; out.footer = null;
+    delete out.riskHoldLeft;
+    out.fuseSwitch = 'downgrade';
+  } else if (layer.verdict === 'attention' && raw.route === 'skip') {
+    out.route = 'attention'; out.action = 'attention'; out.tier = layer.tier; out.reason = layer.reason;
+    out.fuseSwitch = 'attention';
+  }
+  out.fuse = layer.obs.fuse;
+  out.fuse_reason = layer.obs.fuse_reason;
+  out.e1_e2 = layer.obs.e1 + '|' + layer.obs.e2;
+  return out;
+}
+
+// 出口兜底（lead 2026-11-30 定稿）：被判 skip / attention 之后（这两条分支都不带 footer），
+// 用**现有**危机规则对原文再跑一次（crisisCheck 本身一行不改、不新建词表）；只要规则命中
+// （rules 非空，含被否定词/分级器降下来的），就注 passive footer，block 不动。
+// footer 是安全兜底，该由「这句话说了什么」决定，不该由「哪个分支先跑」决定。
+//
+// 抽成函数是因为它必须在**两条路**上都跑（lead m21810）：融合层全关时 analyzeCore 直接
+// return raw，兜底曾因此成了生产里的死代码。原地改 out，返回 out 方便链式调用。
+function applyFooterFallback(out, text) {
+  if (!out) return out;
+  if (!(out.route === 'skip' || out.route === 'attention')) return out;
+  if (out.footer) return out;
+  const t0 = process.hrtime.bigint();
+  let cx2 = null;
+  try { cx2 = crisisCheck(text); } catch (e) { logLine({ ev: 'skip-footer-check-error', msg: String((e && e.message) || e) }); }
+  skipFooterMs += Number(process.hrtime.bigint() - t0) / 1e6;
+  skipFooterChecks += 1;
+  if (cx2 && Array.isArray(cx2.rules) && cx2.rules.length) {
+    const ft = hotlineFooter('passive');
+    if (ft) {
+      out.footer = ft;
+      out.fallback_footer = true;            // 标记：这条 footer 是兜底注的，不是危机分支注的
+      out.fallback_branch = out.route;       // 'skip' | 'attention'
+      out.fallback_rules = cx2.rules.join(',');
+    }
+  }
+  return out;
+}
+
 async function analyzeCore(text, convId) {
+  const raw = await analyzeCoreRaw(text, convId);
+  // 开关全关 = 生产现状：不跑融合层，但兜底照样要跑（否则它在生产里是死的）
+  if (!CRISIS_ANY_ON && !OBSERVE_ON) return applyFooterFallback({ ...raw }, text);
+  let layer = { verdict: 'none', tier: '', reason: '', source: 'off', obs: { e1: 'none', e2: 'none', fuse: 'none', fuse_reason: '' } };
+  if (CRISIS_ANY_ON) { try { layer = await crisisLayer(text, raw); } catch (e) { logLine({ ev: 'crisis-layer-error', msg: String((e && e.message) || e) }); } }
+  const out = layer.verdict === 'none' ? { ...raw } : applyCrisisLayer(raw, layer);
+  if (layer.verdict === 'crisis' && raw.route !== 'crisis') { holdBump(convId); out.riskHoldLeft = holdLeft(convId); }
+  applyFooterFallback(out, text);
+  // 字段与 server.mjs 的生产行对齐（conv/route/tier/block_chars/footer_chars/hold/temp/t），
+  // 后面三个是本进程多带的（reason/fuse/fuse_reason/e1_e2），只增不改名。
+  observeTurn({
+    conv: String(convId || '').slice(0, 24),
+    route: out.route == null ? 'none' : out.route,
+    tier: out.tier || 'none',
+    reason: out.reason || '',
+    block_chars: String(out.block || '').length,
+    footer_chars: String(out.footer || '').length,
+    hold: Number(out.riskHoldLeft || 0),
+    temp: null,                      // 本进程没有 payload.temperature；与生产同键，值为 null
+    t: new Date().toISOString(),     // 生产是 ISO 串，不是毫秒数
+    fuse: layer.obs.fuse, fuse_reason: layer.obs.fuse_reason, e1_e2: out.e1_e2 || '',
+  });
+  return out;
+}
+
+async function analyzeCoreRaw(text, convId) {
   if (!text) return { route: 'skip', tier: '', reason: 'empty', score: 0, cardId: '', block: '' };
 
   // 1) 危机先判，不看闸门、不受长度限制
@@ -526,13 +704,23 @@ const server = http.createServer((req, res) => {
   send(404, { error: 'not-found' });
 });
 
-boot()
-  .then(() => server.listen(PORT, '127.0.0.1', () => {
-    console.log(`[emotion] listening on http://127.0.0.1:${PORT} cards=${cards.length}`);
-  }))
-  .catch((e) => {
-    bootError = String(e.message || e);
-    console.error('[emotion] boot failed:', bootError);
-    // 起一个只会回 503 的壳，方便调用方 fail-open
-    server.listen(PORT, '127.0.0.1', () => console.error(`[emotion] degraded shell on ${PORT}`));
-  });
+// skip 出口兜底的耗时统计（只读；测试用它报「每条 skip 多付多少」）
+export function skipFooterStats() {
+  return { checks: skipFooterChecks, msTotal: Number(skipFooterMs.toFixed(3)), msAvg: skipFooterChecks ? Number((skipFooterMs / skipFooterChecks).toFixed(4)) : 0 };
+}
+
+// EMOTION_NO_LISTEN=1 时只导出函数、不起服务（离线回归用，不影响正常启动）
+export { crisisLayer, analyzeCore, analyzeCoreRaw, analyze, hotlineFooter, CRISIS_FUSE_ON, CRISIS_PLAN_ON, CRISIS_META_ON, CRISIS_ANY_ON, OBSERVE_ON };
+
+if (process.env.EMOTION_NO_LISTEN !== '1') {
+  boot()
+    .then(() => server.listen(PORT, '127.0.0.1', () => {
+      console.log(`[emotion] listening on http://127.0.0.1:${PORT} cards=${cards.length}`);
+    }))
+    .catch((e) => {
+      bootError = String(e.message || e);
+      console.error('[emotion] boot failed:', bootError);
+      // 起一个只会回 503 的壳，方便调用方 fail-open
+      server.listen(PORT, '127.0.0.1', () => console.error(`[emotion] degraded shell on ${PORT}`));
+    });
+}
