@@ -522,7 +522,10 @@ export function applyCrisisLayer(raw, layer) {
 // return raw，兜底曾因此成了生产里的死代码。原地改 out，返回 out 方便链式调用。
 function applyFooterFallback(out, text) {
   if (!out) return out;
-  if (!(out.route === 'skip' || out.route === 'attention')) return out;
+  // lead m21922：第三个洞——`route=inject` 且 `reason` 以 `crisis` 开头时（卡片注入抢在尾注之前），
+  // crisisCheck 明明命中了却不带号码。只认 reason 前缀 `crisis`，不把 inject 整个放开。
+  const isCrisisish = out.route === 'inject' && /^crisis/.test(String(out.reason || ''));
+  if (!(out.route === 'skip' || out.route === 'attention' || isCrisisish)) return out;
   if (out.footer) return out;
   const t0 = process.hrtime.bigint();
   let cx2 = null;
@@ -534,7 +537,7 @@ function applyFooterFallback(out, text) {
     if (ft) {
       out.footer = ft;
       out.fallback_footer = true;            // 标记：这条 footer 是兜底注的，不是危机分支注的
-      out.fallback_branch = out.route;       // 'skip' | 'attention'
+      out.fallback_branch = out.route;       // 'skip' | 'attention' | 'inject'
       out.fallback_rules = cx2.rules.join(',');
     }
   }
