@@ -6828,6 +6828,42 @@ async function handleChat(req, res, presetBody) {
     }
   }
 
+  // ---- 每轮观测：一行 JSON，不写正文、不写用户原话。
+  // 字段固定 8 个：conv / route / tier / block_chars / footer_chars / hold / temp / t。
+  // block_chars = 实际注入的 ev.block 长度（没注入记 0）；footer_chars = 实际补进正文的尾注长度。
+  // 无条件写（off/on 都有这行）；写失败只打日志，绝不影响回复。
+  // 切文件：observe-YYYY-MM-DD.jsonl（本地日期）；单文件超 8 MB 轮转成 .1，再超 .2、.3，最多留 3 个备份。
+  try {
+    const emoObs = ctxMeta.emotion || {};
+    const hfObs = ctxMeta.hotlineFooter || {};
+    const OBS_MAX_BYTES = 8 * 1024 * 1024; // 单文件上限 8 MB
+    const OBS_MAX_ROTATE = 3;              // 最多留 observe-*.jsonl.1 / .2 / .3
+    const _d = new Date();
+    const _day = _d.getFullYear() + '-' + String(_d.getMonth() + 1).padStart(2, '0') + '-' + String(_d.getDate()).padStart(2, '0');
+    const obsFile = path.join(DATA, 'observe-' + _day + '.jsonl');
+    try {
+      if (fs.statSync(obsFile).size > OBS_MAX_BYTES) {
+        for (let k = OBS_MAX_ROTATE; k >= 1; k--) {
+          const from = k === 1 ? obsFile : obsFile + '.' + (k - 1);
+          const to = obsFile + '.' + k;
+          try {
+            if (k === OBS_MAX_ROTATE && fs.existsSync(to)) fs.unlinkSync(to);
+            if (fs.existsSync(from)) fs.renameSync(from, to);
+          } catch {}
+        }
+      }
+    } catch {}
+    fs.appendFileSync(obsFile, JSON.stringify({
+      conv: String(conv.id || ''),
+      route: emoObs.route == null ? 'none' : emoObs.route,
+      tier: emoObs.tier || 'none',
+      block_chars: Number(emoObs.blockChars || 0),
+      footer_chars: hfObs.appended ? Number(hfObs.chars || 0) : 0,
+      hold: Number(emoObs.hold || 0),
+      temp: payload.temperature == null ? null : payload.temperature,
+      t: new Date().toISOString(),
+    }) + '\n');
+  } catch (e) { log('[observe] 写失败：' + (e && e.message)); }
   // ---- 落盘
   const durationMs = now() - startedAt;
   const fullContent = (mode === 'continue' ? continueBase : '') + contentText;
