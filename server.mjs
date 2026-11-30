@@ -77,7 +77,11 @@ const execFileAsync = promisify(execFile);
 // 用 DSAPP_DATA 指过去（不设就跟代码放一起，也就是开发时的行为）。
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
-const DATA = process.env.DSAPP_DATA ? path.resolve(process.env.DSAPP_DATA) : path.join(ROOT, 'data');
+// 沙盒实例：DSAPP_SANDBOX=1 —— 换一份数据目录、不接管 QQ、端口让开线上那份。
+// 2026-11-30 实测：另一个会话起的 node server.mjs 在 8899 上轮询同一个 NapCat，
+// 同一条消息被回了两次、两种口吻（8787 写 c_mEslcTXCJoga，8899 写 c_eG46Lky50h42）。
+const SANDBOX = process.env.DSAPP_SANDBOX === '1';
+const DATA = process.env.DSAPP_DATA ? path.resolve(process.env.DSAPP_DATA) : path.join(ROOT, SANDBOX ? 'data-sandbox' : 'data');
 const CONV_DIR = path.join(DATA, 'conversations');
 const UPLOAD_DIR = path.join(DATA, 'uploads');
 const INDEX_FILE = path.join(CONV_DIR, 'index.json');
@@ -158,7 +162,7 @@ function napcatShellRoot(settings) {
   return path.join(napcatHome(), 'shell');
 }
 
-const BASE_PORT = Number(process.env.PORT || 8787);
+const BASE_PORT = Number(process.env.PORT || (SANDBOX ? 8790 : 8787));
 const HOST = '127.0.0.1';
 
 // 官方 App 现役模型（GET /models 可查）
@@ -1452,7 +1456,8 @@ async function qqStatus() {
 /** QQ 的句号后处理：真人打字很少敲「。」——句末不加，句中的也换成逗号。
  *  只作用于发到 QQ 的文本，正经对话框（/api/chat）一个字都不动。 */
 function qqDepunct(text) {
-  const lines = String(text == null ? '' : text).split('\n');
+  // 最后一道闸：上游哪条路漏下来的 ```tune 块，都不许发到 QQ 上。
+  const lines = stripTuneBlock(String(text == null ? '' : text)).split('\n');
   const out = lines.map(line => {
     let s = line.trim();
     // 行末吊着的句号 / 逗号 / 顿号 / 分号都去掉：「行吧。」→「行吧」
@@ -1470,6 +1475,7 @@ function qqDepunct(text) {
 
 /** 发一条到 QQ（私聊优先，有群号就发群） */
 async function qqSendText(text) {
+  if (SANDBOX) { console.log('[QQ] 沙盒模式：跳过一次发送'); return null; }
   const settings = await loadSettings();
   const cfg = effQqConfig(settings);
   const clean = qqDepunct(text);
@@ -1555,7 +1561,9 @@ async function chatOnce(conv, text, settings, { attachments = [], relay = null, 
   if (!r.ok) throw new Error(`HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
   const data = await r.json();
   const msg = data?.choices?.[0]?.message || {};
-  const answer = harvestAiEvents(String(msg.content || '').trim(), { conv: conv.id, convTitle: conv.title });
+  // QQ 这条路不走自调，也没人替模型剥掉它自己留的 ```tune 块——
+  // 2026-11-30 实测：会话 c_mEslcTXCJoga 的 m_Yd8IQURocIo1 把 {"addendum":…} 原样发到了 QQ 上。
+  const answer = stripTuneBlock(harvestAiEvents(String(msg.content || '').trim(), { conv: conv.id, convTitle: conv.title }));
   if (!answer) throw new Error('模型返回了空回答');
   const assistant = newMessage('assistant', answer, msg.reasoning_content ? { reasoning: String(msg.reasoning_content) } : {});
   conv.messages.push(assistant);
@@ -3868,6 +3876,13 @@ function stopQqEvents() {
 }
 
 async function startQQBridge() {
+  // 沙盒实例一律不碰 QQ：不抢锁、不轮询、不回话。
+  // 它在另一份 data 目录里，跟线上那份（8787 + 锁端口 39721）彻底隔开。
+  if (SANDBOX) {
+    qqOwner.why = '沙盒模式（DSAPP_SANDBOX=1）不接管 QQ';
+    console.log('[QQ] ' + qqOwner.why);
+    return;
+  }
   if (qqState.timer) return;
   // 先抢主人的位子：抢不到就只读不回，别和另一个实例一起回同一句话。
   if (!qqOwner.srv) {
@@ -6687,17 +6702,19 @@ async function handleChat(req, res, presetBody) {
 
   // ---- 自我调整：模型在回答末尾留的 ```tune 块不给人看，落盘后从正文里剥掉
   let tuneApplied = null;
-  if (contentText && settings.selfTune !== false) {
-    const patch = parseTuneBlock(contentText);
+  if (contentText) {
+    const patch = settings.selfTune === false ? null : parseTuneBlock(contentText);
     if (patch) {
       const r = selfTune.apply(patch, { by: 'model', why: patch.why });
       if (r.ok) {
         tuneApplied = r.applied;
-        contentText = stripTuneBlock(contentText);
         ctxMeta.selfTune = { ...(ctxMeta.selfTune || {}), applied: tuneApplied };
         log(`自我调整（模型自己改的）：${Object.keys(tuneApplied).join('+')}${patch.why ? ` · ${patch.why}` : ''}`);
       }
     }
+    // 不管自调成没成，块本身都不许进正文：以前只有 r.ok 时才剥，
+    // 自调被拒（温度越界之类）就把 {"addendum":…} 原样留在回答里了。
+    contentText = stripTuneBlock(contentText);
   }
 
   // ---- AI 自己标注的事件：抽一条进事件记录，标记从正文里抹掉
